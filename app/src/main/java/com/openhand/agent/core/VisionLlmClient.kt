@@ -49,7 +49,11 @@ class OpenAiCompatibleClient(
         userPrompt: String,
         screenshotBase64: String?
     ): String = withContext(Dispatchers.IO) {
-        val endpoint = "${baseUrl.trimEnd('/')}/chat/completions"
+        val cleanBase = baseUrl.trimEnd('/')
+        if (cleanBase.startsWith("http://", ignoreCase = true) && !isLocalOrLanUrl(cleanBase)) {
+            throw NonRetryableHttpException("安全限制：公网模型接口必须使用 HTTPS，禁止通过明文 HTTP 发送 API Key 与屏幕数据")
+        }
+        val endpoint = "$cleanBase/chat/completions"
         val bodyJson = buildRequestPayload(systemPrompt, userPrompt, screenshotBase64)
 
         val requestBuilder = Request.Builder()
@@ -92,6 +96,18 @@ class OpenAiCompatibleClient(
     }
 
     private class NonRetryableHttpException(message: String) : IOException(message)
+
+    private fun isLocalOrLanUrl(url: String): Boolean {
+        val host = url.removePrefix("http://").removePrefix("HTTP://")
+            .substringBefore('/')
+            .substringBefore(':')
+            .lowercase()
+        return host == "localhost" ||
+            host == "127.0.0.1" ||
+            host.startsWith("192.168.") ||
+            host.startsWith("10.") ||
+            Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host)
+    }
 
     internal fun buildRequestPayload(
         systemPrompt: String,

@@ -248,8 +248,60 @@ class AgentController(
                     else -> Unit
                 }
 
-                // Step 4: Stage-2 Local Action Safety Guard (BEFORE gesture execution)
-                val actionSafety = SafetyGuard.inspectAction(action, snapshot)
+                // Step 4: Pre-execution TOCTOU re-verification on a FRESH live UI snapshot
+                // Protects against popups/payment sheets/app switches that occurred while waiting for LLM
+                val needsFreshCheck = action is AgentAction.Click ||
+                    action is AgentAction.LongPress ||
+                    action is AgentAction.InputText
+
+                val executionSnapshot = if (needsFreshCheck) {
+                    val fresh = capturer.capture(includeScreenshot = false)
+                    val pkgChanged = snapshot.packageName.isNotBlank() &&
+                        fresh.packageName.isNotBlank() &&
+                        fresh.packageName != snapshot.packageName
+
+                    if (pkgChanged) {
+                        val reason = "等待模型期间前台应用已切换（${snapshot.packageName} -> ${fresh.packageName}），已取消本次点击防止误点。"
+                        history.add(
+                            StepRecord(
+                                stepIndex = step,
+                                screenHash = screenHash,
+                                actionSummary = "前置校验拦截(前台突变)",
+                                outcome = reason,
+                                usedVision = attachVision,
+                                durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                                blockedBySafety = true
+                            )
+                        )
+                        val shouldContinue = pauseForUser(reason, SafetyCategory.FOREGROUND_CHANGED, history)
+                        if (!shouldContinue) return
+                        continue
+                    }
+
+                    val freshScreenSafety = SafetyGuard.inspectScreen(fresh, strictMode = config.strictSafetyMode)
+                    if (freshScreenSafety.blocked) {
+                        history.add(
+                            StepRecord(
+                                stepIndex = step,
+                                screenHash = screenHash,
+                                actionSummary = "执行前复检拦截(${freshScreenSafety.category.name})",
+                                outcome = freshScreenSafety.reason,
+                                usedVision = attachVision,
+                                durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                                blockedBySafety = true
+                            )
+                        )
+                        val shouldContinue = pauseForUser(freshScreenSafety.reason, freshScreenSafety.category, history)
+                        if (!shouldContinue) return
+                        continue
+                    }
+                    fresh
+                } else {
+                    snapshot
+                }
+
+                // Stage-2 Local Action Safety Guard (validates both elementId AND geometric coordinates x,y)
+                val actionSafety = SafetyGuard.inspectAction(action, executionSnapshot)
                 if (actionSafety.blocked) {
                     history.add(
                         StepRecord(
@@ -267,13 +319,13 @@ class AgentController(
                     continue
                 }
 
-                // Step 5: Execute gesture / input
+                // Step 5: Execute gesture / input against the verified fresh snapshot
                 val summary = formatAction(action)
                 _state.update {
                     it.copy(statusMessage = "第 $step/$maxSteps 步：执行 $summary")
                 }
 
-                val execResult = executor.execute(action, snapshot)
+                val execResult = executor.execute(action, executionSnapshot)
                 history.add(
                     StepRecord(
                         stepIndex = step,

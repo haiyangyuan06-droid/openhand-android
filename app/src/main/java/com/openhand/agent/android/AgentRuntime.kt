@@ -1,6 +1,9 @@
 package com.openhand.agent.android
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import com.openhand.agent.core.ActionExecutor
 import com.openhand.agent.core.AgentAction
 import com.openhand.agent.core.AgentConfig
@@ -15,10 +18,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** Process-wide runtime registry wiring AccessibilityService, ConfigStore, and AgentController. */
+/**
+ * Process-wide runtime registry wiring AccessibilityService, hardware-backed EncryptedSharedPreferences
+ * (Android Keystore AES256-GCM for API Key storage), and AgentController.
+ */
 object AgentRuntime {
 
     private const val PREF_NAME = "openhand_config"
+    private const val SECRET_PREF_NAME = "openhand_secrets_encrypted"
 
     private val _accessibilityConnected = MutableStateFlow(false)
     val accessibilityConnected: StateFlow<Boolean> = _accessibilityConnected.asStateFlow()
@@ -59,12 +66,38 @@ object AgentRuntime {
         _accessibilityConnected.value = connected
     }
 
+    private fun securePrefs(context: Context): SharedPreferences? = runCatching {
+        val masterKey = MasterKey.Builder(context.applicationContext)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context.applicationContext,
+            SECRET_PREF_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }.getOrNull()
+
     fun loadConfig(context: Context): AgentConfig {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val encrypted = securePrefs(context)
+
+        // Seamless migration: move any legacy plaintext api_key into Keystore EncryptedSharedPreferences and scrub it
+        var apiKey = encrypted?.getString("api_key", "").orEmpty()
+        val legacyKey = sp.getString("api_key", "").orEmpty()
+        if (legacyKey.isNotBlank()) {
+            if (apiKey.isBlank()) {
+                apiKey = legacyKey
+                encrypted?.edit()?.putString("api_key", legacyKey)?.apply()
+            }
+            sp.edit().remove("api_key").apply()
+        }
+
         val visionStr = sp.getString("vision_mode", VisionMode.SMART.name) ?: VisionMode.SMART.name
         return AgentConfig(
             baseUrl = sp.getString("base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1").orEmpty(),
-            apiKey = sp.getString("api_key", "").orEmpty(),
+            apiKey = apiKey,
             model = sp.getString("model", "qwen-vl-plus").orEmpty(),
             visionMode = runCatching { VisionMode.valueOf(visionStr) }.getOrDefault(VisionMode.SMART),
             maxSteps = sp.getInt("max_steps", 15).coerceIn(3, 30),
@@ -76,9 +109,10 @@ object AgentRuntime {
     }
 
     fun saveConfig(context: Context, config: AgentConfig) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        sp.edit()
             .putString("base_url", config.baseUrl.trim())
-            .putString("api_key", config.apiKey.trim())
+            .remove("api_key") // Never store API Key in plaintext SharedPreferences
             .putString("model", config.model.trim())
             .putString("vision_mode", config.visionMode.name)
             .putInt("max_steps", config.maxSteps)
@@ -87,5 +121,9 @@ object AgentRuntime {
             .putBoolean("strict_safety_mode", config.strictSafetyMode)
             .putBoolean("offline_demo_mode", config.offlineDemoMode)
             .apply()
+
+        securePrefs(context)?.edit()
+            ?.putString("api_key", config.apiKey.trim())
+            ?.apply()
     }
 }

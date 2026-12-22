@@ -124,4 +124,16 @@ class OpenAiClientHttpTest {
         assertTrue(parsed is AgentAction.Scroll)
         assertEquals(ScrollDirection.DOWN, (parsed as AgentAction.Scroll).direction)
     }
+
+    @Test
+    fun refusesPublicPlaintextHttpEndpointToProtectApiKey() = runBlocking {
+        val client = OpenAiCompatibleClient("http://api.example.com/v1", "sk-secret", "gpt-4o-mini")
+        var caught: IOException? = null
+        try {
+            client.decideNextAction("SYS", "PROMPT", null)
+        } catch (e: IOException) {
+            caught = e
+        }
+        assertTrue(caught != null && caught.message!!.contains("HTTPS"))
+    }
 }

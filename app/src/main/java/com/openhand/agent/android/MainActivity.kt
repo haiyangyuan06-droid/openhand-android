@@ -161,7 +161,7 @@ class MainActivity : AppCompatActivity() {
             cbOfflineDemo.isChecked = false
         }
         findViewById<Button>(R.id.btn_preset_ollama).setOnClickListener {
-            etBaseUrl.setText("http://192.168.1.100:11434/v1")
+            etBaseUrl.setText("http://127.0.0.1:11434/v1")
             etModel.setText("qwen2.5vl:7b")
             cbOfflineDemo.isChecked = false
         }

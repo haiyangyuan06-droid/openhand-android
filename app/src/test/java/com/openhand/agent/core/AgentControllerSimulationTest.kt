@@ -1,10 +1,6 @@
 package com.openhand.agent.core
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -29,11 +25,12 @@ class AgentControllerSimulationTest {
         text: String,
         clickable: Boolean = true,
         editable: Boolean = false,
-        isPassword: Boolean = false
+        isPassword: Boolean = false,
+        bounds: Bounds = Bounds(50, id * 100, 900, id * 100 + 80)
     ) = UiElement(
         id = id,
         text = text,
-        bounds = Bounds(50, id * 100, 900, id * 100 + 80),
+        bounds = bounds,
         clickable = clickable,
         editable = editable,
         isPassword = isPassword
@@ -93,11 +90,11 @@ class AgentControllerSimulationTest {
 
     @Test
     fun midTaskCaptchaPausesWithoutCallingLlmAndResumesAfterUserSolves() = runTest {
-        var step = 0
+        var phase = 0
         var llmCalls = 0
         val capturer = object : ScreenCapturer {
             override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
-                return when (step) {
+                return when (phase) {
                     0 -> ScreenSnapshot("com.shop", "Home", 1080, 2400, listOf(el(1, "我的订单"), el(2, "首页"), el(3, "分类"), el(4, "购物车")))
                     1 -> ScreenSnapshot("com.shop", "Verify", 1080, 2400, listOf(el(1, "请拖动滑块完成安全验证")))
                     else -> ScreenSnapshot("com.shop", "Orders", 1080, 2400, listOf(el(1, "待收货 1 件"), el(2, "全部订单"), el(3, "退换"), el(4, "评价")))
@@ -106,7 +103,7 @@ class AgentControllerSimulationTest {
         }
         val executor = object : ActionExecutor {
             override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
-                step = 1 // Clicking "我的订单" lands on CAPTCHA screen
+                phase = 1
                 return ExecutionResult(true, "已点击")
             }
         }
@@ -125,13 +122,11 @@ class AgentControllerSimulationTest {
         controller.startTask("查看我的待收货订单", baseConfig)
         advanceUntilIdle()
 
-        // Must be paused at CAPTCHA and LLM must NOT have been called on CAPTCHA screen
         assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
         assertEquals(SafetyCategory.CAPTCHA_CHALLENGE, controller.state.value.pauseCategory)
         assertEquals(1, llmCalls)
 
-        // Simulate user manually solving CAPTCHA -> app transitions to Orders page -> user clicks Resume
-        step = 2
+        phase = 2
         controller.resumeAfterUser()
         advanceUntilIdle()
 
@@ -141,15 +136,68 @@ class AgentControllerSimulationTest {
     }
 
     @Test
-    fun stage2InterceptsHallucinatedPayClickBeforeExecutorRuns() = runTest {
+    fun toctouPreExecutionCheckCatchesPaymentPopupAppearingDuringLlmLatency() = runTest {
+        // Real Stage-2 / TOCTOU test (ChatGPT #2 & #5 + Gemini #5):
+        // 1st capture (before LLM) is completely safe -> LLM returns click(id=2) ->
+        // While LLM was thinking, a payment popup appears -> fresh pre-execution re-capture MUST intercept!
+        var captureCount = 0
         var executorInvoked = false
-        // Screen has an element whose text is "立即付款" but suppose Stage 1 was bypassed via subtle label test:
-        // Wait: Stage 1 also catches "立即付款", so test Stage 2 with a password node check via inspectAction directly
-        // AND test full loop where screen triggers Stage 1 immediately and executor never runs.
-        val snap = ScreenSnapshot("com.shop", "Order", 1080, 2400, listOf(el(1, "商品详情"), el(2, "确认付款")))
+        var llmInvoked = false
+
+        val safeScreen = ScreenSnapshot("com.shop", "Detail", 1080, 2400, listOf(el(1, "商品介绍"), el(2, "查看规格"), el(3, "收藏"), el(4, "客服")))
+        val popupPayScreen = ScreenSnapshot("com.shop", "Detail", 1080, 2400, listOf(el(1, "快捷支付弹窗"), el(2, "确认付款 ¥99.00")))
+
         val controller = AgentController(
             capturer = object : ScreenCapturer {
-                override suspend fun capture(includeScreenshot: Boolean) = snap
+                override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
+                    captureCount++
+                    return if (captureCount == 1) safeScreen else popupPayScreen
+                }
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    executorInvoked = true
+                    return ExecutionResult(true, "clicked")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                        llmInvoked = true
+                        return """{"action":"click","id":2,"reason":"查看规格"}"""
+                    }
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("查看商品规格", baseConfig)
+        advanceUntilIdle()
+
+        assertTrue("LLM must have been called on the initially safe screen", llmInvoked)
+        assertEquals(2, captureCount)
+        assertFalse("Executor MUST NOT run when payment popup appeared during LLM call", executorInvoked)
+        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
+        assertEquals(SafetyCategory.PAYMENT_OR_AUTH, controller.state.value.pauseCategory)
+        controller.emergencyStop()
+    }
+
+    @Test
+    fun toctouPreExecutionCheckAbortsWhenForegroundAppSwitchesDuringLlmCall() = runTest {
+        var captureCount = 0
+        var executorInvoked = false
+
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
+                    captureCount++
+                    return if (captureCount == 1) {
+                        ScreenSnapshot("com.shop", "Home", 1080, 2400, listOf(el(1, "推荐"), el(2, "搜索"), el(3, "分类"), el(4, "活动")))
+                    } else {
+                        ScreenSnapshot("com.sudden.ad", "Popup", 1080, 2400, listOf(el(1, "立即下载")))
+                    }
+                }
             },
             executor = object : ActionExecutor {
                 override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
@@ -168,17 +216,65 @@ class AgentControllerSimulationTest {
             delayFn = {}
         )
 
-        controller.startTask("帮我下单", baseConfig)
+        controller.startTask("搜索商品", baseConfig)
         advanceUntilIdle()
 
-        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
-        assertEquals(SafetyCategory.PAYMENT_OR_AUTH, controller.state.value.pauseCategory)
         assertFalse(executorInvoked)
-
-        // User decides NOT to pay and hits Emergency Stop
+        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
+        assertEquals(SafetyCategory.FOREGROUND_CHANGED, controller.state.value.pauseCategory)
         controller.emergencyStop()
+    }
+
+    @Test
+    fun trueStage2BlocksCoordinateClickOverDestructiveButtonWhenStrictModeOff() = runTest {
+        // Demonstrates Stage-2 independently blocking a raw coordinate click even when Stage-1 allowed the screen (strictMode=false)
+        var executorInvoked = false
+        var llmCalled = false
+        val deleteBounds = Bounds(300, 1200, 780, 1320)
+        val snap = ScreenSnapshot(
+            packageName = "com.android.settings",
+            activityName = "AccountSettings",
+            width = 1080,
+            height = 2400,
+            elements = listOf(
+                el(1, "账号信息"),
+                el(2, "修改昵称"),
+                el(3, "通知设置"),
+                el(4, "永久注销", bounds = deleteBounds)
+            )
+        )
+
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean) = snap
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    executorInvoked = true
+                    return ExecutionResult(true, "clicked")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                        llmCalled = true
+                        // LLM tries raw coordinate click without elementId!
+                        return """{"action":"click","x":540,"y":1260,"reason":"点底部按钮"}"""
+                    }
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("修改昵称", baseConfig.copy(strictSafetyMode = false))
         advanceUntilIdle()
-        assertEquals(AgentRunStatus.STOPPED, controller.state.value.status)
+
+        assertTrue("Stage-1 allowed screen with strictMode=false so LLM ran", llmCalled)
+        assertFalse("Stage-2 MUST catch coordinate click on 永久注销 before executor runs", executorInvoked)
+        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
+        assertEquals(SafetyCategory.DESTRUCTIVE_ACTION, controller.state.value.pauseCategory)
+        controller.emergencyStop()
     }
 
     @Test
@@ -214,10 +310,9 @@ class AgentControllerSimulationTest {
         controller.startTask("点一个没反应的按钮", baseConfig)
         advanceUntilIdle()
 
-        // Step 1: rich UI -> text-only (false). Step 2 & 3: stuck -> escalates to vision (true). Step 4: hard abort!
         assertEquals(listOf(false, true, true), visionFlags)
         assertEquals(AgentRunStatus.STOPPED, controller.state.value.status)
-        assertTrue(controller.state.value.statusMessage.contains("防死循环") || controller.state.value.statusMessage.contains("死循环"))
+        assertTrue(controller.state.value.statusMessage.contains("死循环"))
     }
 
     @Test
@@ -266,7 +361,7 @@ class AgentControllerSimulationTest {
             delayFn = {}
         )
 
-        controller.startTask("打开微信", baseConfig.copy(apiKey = "", offlineDemoMode = false))
+        controller.startTask("打开设置", baseConfig.copy(apiKey = "", offlineDemoMode = false))
         assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
         assertTrue(controller.state.value.statusMessage.contains("API Key"))
     }

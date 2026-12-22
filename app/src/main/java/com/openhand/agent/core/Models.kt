@@ -12,6 +12,14 @@ data class Bounds(
     val centerX: Int get() = left + width / 2
     val centerY: Int get() = top + height / 2
     val isValid: Boolean get() = width > 0 && height > 0
+
+    fun contains(x: Int, y: Int, marginPx: Int = 0): Boolean {
+        if (!isValid) return false
+        return x >= (left - marginPx) &&
+            x <= (right + marginPx) &&
+            y >= (top - marginPx) &&
+            y <= (bottom + marginPx)
+    }
 }
 
 /** Interactive or informative node extracted from Android AccessibilityNodeInfo. */
@@ -54,9 +62,19 @@ data class ScreenSnapshot(
     val elements: List<UiElement>,
     val screenshotBase64: String? = null,
     val isBlackScreen: Boolean = false,
+    val isPartialBlackScreen: Boolean = false,
+    val screenshotCaptureFailed: Boolean = false,
+    /** Sensitive signals collected across the FULL accessibility tree (not truncated at 60 nodes). */
+    val fullTreeSensitiveSignals: List<String> = emptyList(),
+    /** True when the active window hosts a WebView / SurfaceView / FlutterView where text tree may be blind. */
+    val hasOpaqueWebOrSurface: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
 ) {
     fun findElement(id: Int?): UiElement? = if (id == null) null else elements.firstOrNull { it.id == id }
+
+    /** Geometric hit-test for raw coordinate clicks so coordinate-only LLM actions cannot bypass Stage-2 checks. */
+    fun elementsAt(x: Int, y: Int, marginPx: Int = 24): List<UiElement> =
+        elements.filter { it.bounds.contains(x, y, marginPx) }
 }
 
 enum class ScrollDirection { UP, DOWN, LEFT, RIGHT }
@@ -67,8 +85,11 @@ enum class SafetyCategory {
     CAPTCHA_CHALLENGE,
     PAYMENT_OR_AUTH,
     SECURE_BLACK_SCREEN,
+    SECURE_SCREEN_UNKNOWN,
+    OPAQUE_CANVAS_RISK,
     DESTRUCTIVE_ACTION,
-    PROTECTED_PACKAGE
+    PROTECTED_PACKAGE,
+    FOREGROUND_CHANGED
 }
 
 /** Result of local safety inspection before LLM upload or gesture execution. */
@@ -140,15 +161,12 @@ sealed class AgentAction {
 }
 
 enum class VisionMode {
-    /** Send text UI tree when clear; escalate to SoM annotated screenshot when sparse or stuck. */
     SMART,
-    /** Always attach compressed SoM annotated screenshot (higher accuracy, more tokens). */
     ALWAYS,
-    /** Never upload screenshots; pure Accessibility UI tree only (lowest cost & highest privacy). */
     TEXT_ONLY
 }
 
-/** Runtime configuration saved on device. */
+/** Runtime configuration saved on device (apiKey stored separately in Android Keystore EncryptedSharedPreferences). */
 data class AgentConfig(
     val baseUrl: String = "https://dashscope.aliyuncs.com/compatible-mode/v1",
     val apiKey: String = "",

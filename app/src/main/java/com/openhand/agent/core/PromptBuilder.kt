@@ -89,7 +89,7 @@ object PromptBuilder {
                     if (el.scrollable) add("可滚动")
                     if (el.checked) add("已选")
                 }.joinToString(",")
-                val label = el.label.replace("\n", " ").take(40)
+                val label = SafetyGuard.redactSensitiveText(el.label.replace("\n", " ").take(48))
                 appendLine("[${el.id}] ${el.shortType()} \"$label\" ($flags) 中心(${el.bounds.centerX},${el.bounds.centerY})")
             }
         }
