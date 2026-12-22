@@ -384,7 +384,10 @@ class AgentController(
                 // Step 4: Pre-execution TOCTOU re-verification on a FRESH live snapshot + target identity re-binding
                 val needsFreshCheck = parsedAction is AgentAction.Click ||
                     parsedAction is AgentAction.LongPress ||
-                    parsedAction is AgentAction.InputText
+                    parsedAction is AgentAction.InputText ||
+                    parsedAction is AgentAction.Scroll ||
+                    parsedAction is AgentAction.Back ||
+                    parsedAction is AgentAction.Home
 
                 var executionSnapshot = snapshot
                 var verifiedAction = parsedAction
@@ -463,11 +466,12 @@ class AgentController(
                     executionSnapshot = fresh
                 }
 
-                // Stage-2 Local Action Safety Guard (validates rebound elementId, full-tree sensitive bounds & blank raw coords)
+                // Stage-2 Local Action Safety Guard (validates OpenApp, rebound elementId, password target, full-tree bounds & blank coords)
                 val actionSafety = SafetyGuard.inspectAction(
                     action = verifiedAction,
                     snapshot = executionSnapshot,
-                    strictMode = config.strictSafetyMode
+                    strictMode = config.strictSafetyMode,
+                    protectWeChatCompletely = config.protectWeChatCompletely
                 )
                 if (actionSafety.blocked) {
                     history.add(
@@ -577,14 +581,13 @@ class AgentController(
         is AgentAction.Done -> "完成"
     }
 
-    /** Loopback (http/https) or self-hosted LAN HTTPS endpoints may omit API Key (e.g. Ollama). */
-    private fun isSelfHostedEndpoint(url: String): Boolean {
-        val host = url.trim()
-            .removePrefix("https://").removePrefix("HTTPS://")
-            .removePrefix("http://").removePrefix("HTTP://")
-            .substringBefore('/')
-            .substringBefore(':')
-            .lowercase()
+    /** Loopback (http/https) or self-hosted LAN HTTPS endpoints without userinfo may omit API Key (e.g. Ollama). */
+    internal fun isSelfHostedEndpoint(url: String): Boolean {
+        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        if (uri.rawUserInfo != null || uri.rawAuthority.orEmpty().contains('@')) return false
+        val host = uri.host?.lowercase() ?: return false
         return host == "localhost" ||
             host == "127.0.0.1" ||
             host.startsWith("192.168.") ||

@@ -575,4 +575,99 @@ class AgentControllerSimulationTest {
         assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
         assertTrue(controller.state.value.statusMessage.contains("离线演示失败"))
     }
+
+    @Test
+    fun toctouPreExecutionCheckInterceptsScrollWhenPaymentPopupAppears() = runTest {
+        var captures = 0
+        var executed = false
+        val safe = ScreenSnapshot("com.shop", "Feed", 1080, 2400, listOf(el(1, "A"), el(2, "B"), el(3, "C"), el(4, "D")))
+        val payPopup = ScreenSnapshot("com.shop", "Feed", 1080, 2400, listOf(el(1, "确认支付 ¥199")))
+
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
+                    captures++
+                    return if (captures == 1) safe else payPopup
+                }
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    executed = true
+                    return ExecutionResult(true, "scrolled")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                        return """{"action":"scroll","direction":"down"}"""
+                    }
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("继续浏览", baseConfig)
+        advanceUntilIdle()
+
+        assertFalse("Scroll must NOT execute after payment popup appeared", executed)
+        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
+        assertEquals(SafetyCategory.PAYMENT_OR_AUTH, controller.state.value.pauseCategory)
+        controller.emergencyStop()
+    }
+
+    @Test
+    fun stage2BlocksOpenAppTargetingProtectedBankOrAlipay() = runTest {
+        var executed = false
+        val home = ScreenSnapshot("com.android.launcher", "Home", 1080, 2400, listOf(el(1, "设置"), el(2, "日历"), el(3, "相机"), el(4, "浏览器")))
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean) = home
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    executed = true
+                    return ExecutionResult(true, "launched")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                        return """{"action":"open_app","package":"com.eg.android.AlipayGphone"}"""
+                    }
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("打开应用", baseConfig)
+        advanceUntilIdle()
+
+        assertFalse("OpenApp targeting Alipay must be blocked in Stage-2", executed)
+        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
+        assertEquals(SafetyCategory.PROTECTED_PACKAGE, controller.state.value.pauseCategory)
+        controller.emergencyStop()
+    }
+
+    @Test
+    fun rejectsUserinfoBypassUrlAsSelfHostedEndpoint() = runTest {
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean) = error("should not capture")
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot) = error("should not exec")
+            },
+            llmFactory = { OfflineDemoLlmClient() },
+            scope = this,
+            delayFn = {}
+        )
+
+        assertFalse(controller.isSelfHostedEndpoint("http://127.0.0.1:80@evil.com/v1"))
+        assertFalse(controller.isSelfHostedEndpoint("https://localhost@attacker.org/v1"))
+        assertTrue(controller.isSelfHostedEndpoint("http://127.0.0.1:11434/v1"))
+        controller.startTask("测试", baseConfig.copy(baseUrl = "https://127.0.0.1@evil.com/v1", apiKey = ""))
+        assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
+    }
 }

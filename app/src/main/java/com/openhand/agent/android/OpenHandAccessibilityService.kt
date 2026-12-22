@@ -72,14 +72,29 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         super.onDestroy()
     }
 
+    private fun isTransientOverlayOrWidgetClass(cls: String): Boolean {
+        return cls.startsWith("android.widget.") ||
+            cls.startsWith("android.view.") ||
+            cls.startsWith("android.inputmethodservice.") ||
+            cls == "android.app.Dialog" ||
+            cls == "android.app.AlertDialog" ||
+            cls == "androidx.appcompat.app.AlertDialog" ||
+            cls.startsWith("com.google.android.material.bottomsheet.")
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString().orEmpty()
             val cls = event.className?.toString().orEmpty()
             if (pkg.isNotBlank() && pkg != packageName) {
-                currentPackage = pkg
-                if (cls.isNotBlank()) currentActivity = cls
+                if (pkg != currentPackage) {
+                    currentPackage = pkg
+                    currentActivity = ""
+                }
+                if (cls.isNotBlank() && !isTransientOverlayOrWidgetClass(cls)) {
+                    currentActivity = cls
+                }
             }
         }
     }
@@ -293,7 +308,7 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             }
         }
 
-        val hits = SafetyGuard.classifyNodeSignals(probe)
+        val hits = SafetyGuard.classifyNodeSignals(probe, editable = node.isEditable)
         for ((cat, sig) in hits) {
             ctx.sensitiveSignals.add(sig)
             if (bounds.isValid) {
@@ -457,6 +472,10 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             ?: return false
 
         if (focused.isPassword) return false
+        val focusedProbe = "${focused.text ?: ""} ${focused.contentDescription ?: ""} ${focused.viewIdResourceName ?: ""}"
+        if (SafetyGuard.classifyNodeSignals(focusedProbe, editable = true).any { it.first == com.openhand.agent.core.SafetyCategory.PASSWORD_FIELD }) {
+            return false
+        }
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, action.text)
@@ -481,6 +500,12 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
     }
 
     private fun launchApp(pkgHint: String, appNameHint: String): ExecutionResult {
+        val cfg = AgentRuntime.loadConfig(this)
+        val preVerdict = SafetyGuard.isProtectedAppLaunch(pkgHint, appNameHint, cfg.protectWeChatCompletely)
+        if (preVerdict.blocked) {
+            return ExecutionResult(false, preVerdict.reason)
+        }
+
         val pm = packageManager
         var resolvedPkg = pkgHint.takeIf { it.isNotBlank() && pm.getLaunchIntentForPackage(it) != null }
 
@@ -497,6 +522,11 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
 
         if (resolvedPkg == null) {
             return ExecutionResult(false, "未找到应用「${appNameHint.ifBlank { pkgHint }}」")
+        }
+
+        val resolvedVerdict = SafetyGuard.isProtectedAppLaunch(resolvedPkg, appNameHint, cfg.protectWeChatCompletely)
+        if (resolvedVerdict.blocked) {
+            return ExecutionResult(false, resolvedVerdict.reason)
         }
 
         val launch = pm.getLaunchIntentForPackage(resolvedPkg)?.apply {

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -170,7 +171,17 @@ class MainActivity : AppCompatActivity() {
             cbOfflineDemo.isChecked = false
         }
 
+        etApiKey.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+
         findViewById<Button>(R.id.btn_save_cfg).setOnClickListener {
+            etApiKey.clearFocus()
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             val res = AgentRuntime.saveConfig(this, readConfigFromForm())
             if (res.ok) {
                 Toast.makeText(this, "模型与安全配置已保存", Toast.LENGTH_SHORT).show()
@@ -180,6 +191,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btn_start_task).setOnClickListener {
+            etApiKey.clearFocus()
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             val cfg = readConfigFromForm()
             val saveRes = AgentRuntime.saveConfig(this, cfg)
             if (!saveRes.ok && saveRes.warning != null) {

@@ -8,56 +8,81 @@ on:
     branches: [ "main" ]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-test:
+  verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           java-version: "17"
           distribution: "temurin"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
-      - name: Run all core unit, TOCTOU, coordinate-bypass & fuzz tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Run unit tests, Android Lint security checks, and debug build
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace
 
-      - name: Prepare Release signing keystore
+  release:
+    needs: verify
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Prepare Release signing keystore (fail-closed on tags)
+        env:
+          KS_B64: ${{ secrets.OPENHAND_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "${{ secrets.OPENHAND_KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.OPENHAND_KEYSTORE_BASE64 }}" | base64 -d > /tmp/openhand-release.jks
-            echo "OPENHAND_KEYSTORE_PATH=/tmp/openhand-release.jks" >> "$GITHUB_ENV"
-            echo "OPENHAND_KEYSTORE_PASSWORD=${{ secrets.OPENHAND_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
-            echo "OPENHAND_KEY_ALIAS=${{ secrets.OPENHAND_KEY_ALIAS }}" >> "$GITHUB_ENV"
-            echo "OPENHAND_KEY_PASSWORD=${{ secrets.OPENHAND_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          if [ -n "${KS_B64}" ]; then
+            printf '%s' "${KS_B64}" | base64 -d > /tmp/openhand-release.jks
+            chmod 600 /tmp/openhand-release.jks
             echo "SIGNING_MODE=owner-keystore" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "ERROR: OPENHAND_KEYSTORE_BASE64 secret is required for tagged releases."
+            exit 1
           else
-            keytool -genkeypair -v \
-              -keystore /tmp/openhand-ci-release.jks \
-              -storepass openhand_ci_release_pass \
-              -keypass openhand_ci_release_pass \
-              -alias openhand \
-              -keyalg RSA -keysize 2048 -validity 3650 \
-              -dname "CN=OpenHand OpenSource, OU=CI, O=OpenHand, C=CN"
-            echo "OPENHAND_KEYSTORE_PATH=/tmp/openhand-ci-release.jks" >> "$GITHUB_ENV"
-            echo "OPENHAND_KEYSTORE_PASSWORD=openhand_ci_release_pass" >> "$GITHUB_ENV"
-            echo "OPENHAND_KEY_ALIAS=openhand" >> "$GITHUB_ENV"
-            echo "OPENHAND_KEY_PASSWORD=openhand_ci_release_pass" >> "$GITHUB_ENV"
-            echo "SIGNING_MODE=ci-generated-release-key" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=unsigned-main-check" >> "$GITHUB_ENV"
           fi
 
       - name: Build R8-minified signed Release APK
-        run: ./gradlew assembleRelease --stacktrace
+        env:
+          OPENHAND_KEYSTORE_PATH: /tmp/openhand-release.jks
+          OPENHAND_KEYSTORE_PASSWORD: ${{ secrets.OPENHAND_KEYSTORE_PASSWORD }}
+          OPENHAND_KEY_ALIAS: ${{ secrets.OPENHAND_KEY_ALIAS }}
+          OPENHAND_KEY_PASSWORD: ${{ secrets.OPENHAND_KEY_PASSWORD }}
+        run: |
+          if [ "${SIGNING_MODE}" = "owner-keystore" ]; then
+            ./gradlew assembleRelease --stacktrace
+          else
+            unset OPENHAND_KEYSTORE_PATH OPENHAND_KEYSTORE_PASSWORD OPENHAND_KEY_ALIAS OPENHAND_KEY_PASSWORD
+            ./gradlew assembleRelease --stacktrace
+          fi
 
       - name: Verify Release APK signature and non-debuggable manifest
+        if: env.SIGNING_MODE == 'owner-keystore'
         run: |
           APK="app/build/outputs/apk/release/app-release.apk"
           BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
@@ -66,16 +91,21 @@ jobs:
             echo "ERROR: Release APK must not be debuggable!"
             exit 1
           fi
+          if "${BUILD_TOOLS}/aapt2" dump permissions "${APK}" | grep -q "QUERY_ALL_PACKAGES"; then
+            echo "ERROR: QUERY_ALL_PACKAGES must not be present!"
+            exit 1
+          fi
           ls -lh "${APK}"
 
       - name: Upload Release APK artifact
-        uses: actions/upload-artifact@v4
+        if: env.SIGNING_MODE == 'owner-keystore'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openhand-release-apk
           path: app/build/outputs/apk/release/app-release.apk
 
       - name: Publish GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && env.SIGNING_MODE == 'owner-keystore'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -84,24 +114,28 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
           SHA=$(sha256sum "${APK_NAME}" | awk '{print $1}')
           printf '%s\n' \
-            "OpenHand ${TAG} 正式混淆签名 Release 安装包（支持 Android 11–15，非 debug 包，R8 压缩与核心包混淆，APK v3 签名）。" \
+            "OpenHand ${TAG} 安全加固正式版（Android 11–15，非 debug 包，R8 混淆压缩，固定密钥 APK v2/v3 签名，已通过 Lint 0 Error 与最小权限核验）。" \
             "" \
-            "### 本版本重点修复（响应五方二轮审计）" \
-            "- 修复执行前布局偏移仍点击旧坐标的 P0 漏洞：新增目标控件身份重绑定（位移后自动更新坐标，控件消失或无法唯一确认时按 LAYOUT_SHIFTED 暂停）" \
-            "- 修复离线演示手势失败仍误报 COMPLETED 的 P0 缺陷" \
-            "- 全面修复误拦与漏拦：英文词边界正则（不再把 Hotpot 当成 otp）、去掉单字泛词（不再误拦淘宝待付款/淘口令与计算器数字盘），同时补齐 Buy Now / 一键购买 / 微信转账与红包 / 邮储等主流银行" \
-            "- 微信保护分级：新增「整包保护微信」独立开关，关闭时允许普通聊天，微信支付/钱包/转账/红包仍始终强制拦截" \
-            "- 400 节点全树扫描同步覆盖 Stage-2 敏感坐标区域与 0–9 安全键盘，严格模式拦截不存在的 elementId、空白区裸坐标点击与超限截断控件树" \
-            "- 统一脱敏覆盖目标/历史/控件文字（支持 +86/空格手机号、分组 16–19 位银行卡、固话、身份证），并在截图中对敏感控件像素打码 + 顶部通知栏遮罩提升至 15%" \
-            "- 修复 Keystore 写入失败静默丢 Key 问题；统一明文 HTTP 策略（仅放行本机回环）；固定仓库 Release 签名密钥以支持后续版本直接覆盖升级" \
+            "### 本版本重点修复（综合三轮权限审校与 DeepSeek Harness 实测反馈）" \
+            "- 移除高敏过度权限 \`QUERY_ALL_PACKAGES\`，改用最小 \`<queries>\` 启动器声明，并新增 Android 12+ \`data_extraction_rules.xml\` 显式禁止云备份与换机数据导出" \
+            "- Stage-2 全动作覆盖：拦截 \`OpenApp\` 直接拉起受保护金融/银行/密码管理器（严格受控于微信分级开关），并对 \`Scroll\` / \`Back\` / \`Home\` 补齐执行前 TOCTOU 复检" \
+            "- 补齐自绘密码框漏拦：\`PASSWORD_KEYWORDS\` 扩充，对可编辑输入节点检查裸词「密码 / 口令 / PIN / pwd」（排除「淘口令」及非编辑链接误拦），Stage-2 与 \`performInputText\` 同步复核" \
+            "- 修复 \`Dialog\`/\`PopupWindow\` 弹窗覆盖 \`currentActivity\` 导致收银台/微信支付识别失效的缺陷；\`isLoopbackUrl\` / \`isSelfHostedEndpoint\` 改用严格 \`java.net.URI\` 并拒绝含 \`@\` 的绕过地址" \
+            "- 截断控件树（>400 节点）在附带截图时无条件 Fail-Closed；非金融工具白名单改为精确包名段校验；\`InputText\` 增加 2000 字符上限" \
+            "- 配置界面加入防点击劫持（\`filterTouchesWhenObscured\`）、禁用敏感输入自动填充（\`importantForAutofill=\"no\"\`）、聚焦 API Key 时动态开启 \`FLAG_SECURE\`，并升级 \`security-crypto\` 至正式版 \`1.1.0\`" \
+            "- CI 拆分 \`verify\`（只读令牌）与 \`release\`（仅 push 触发、tag 缺密钥即失败、无硬编码口令回退、步骤级环境变量并 \`always()\` 清理临时密钥），全部 Action 锁定 40 位 commit SHA" \
             "" \
             "- 安装包：\`${APK_NAME}\`" \
             "- SHA-256：\`${SHA}\`" \
-            "- 签名模式：\`${SIGNING_MODE}\`" \
-            "- 升级提示：若手机装有旧版 v1.0.0 或 v1.0.1（旧版使用调试/临时密钥），首次升到 ${TAG} 需先卸载旧版；此后使用固定 \`owner-keystore\` 的新版本可直接覆盖升级。" \
-            "- 详细安装与权限撤销说明请看 \`docs/USER_MANUAL.md\`。" \
+            "- 签名模式：\`owner-keystore\`" \
+            "- 升级提示：若已安装 \`v1.0.2\`（同样使用固定 \`owner-keystore\`），可直接覆盖升级保留配置；若从 \`v1.0.0\`/\`v1.0.1\` 升级，请先卸载旧版。" \
+            "- 详细安装、截图外送隐私边界与权限撤销说明请看 \`docs/USER_MANUAL.md\`。" \
             > release_notes.md
           gh release delete "${TAG}" --yes 2>/dev/null || true
           gh release create "${TAG}" "${APK_NAME}" \
-            --title "OpenHand ${TAG} — 布局重绑定、精准防误拦与固定签名 Release 版" \
+            --title "OpenHand ${TAG} — 最小权限、Stage-2 全动作拦截与安全加固版" \
             --notes-file release_notes.md
+
+      - name: Always scrub temporary signing keystore
+        if: always()
+        run: rm -f /tmp/openhand-release.jks

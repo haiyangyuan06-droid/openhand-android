@@ -71,6 +71,7 @@ object AgentRuntime {
         val warning: String? = null
     )
 
+    @Suppress("DEPRECATION")
     private fun securePrefs(context: Context): Result<SharedPreferences> = runCatching {
         val masterKey = MasterKey.Builder(context.applicationContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)

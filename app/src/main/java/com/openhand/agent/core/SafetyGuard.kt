@@ -27,9 +27,20 @@ object SafetyGuard {
 
     internal val PASSWORD_KEYWORDS = listOf(
         "输入密码", "登录密码", "支付密码", "交易密码", "取款密码", "手势密码",
+        "手势解锁", "解锁图案", "图案密码", "修改密码", "重置密码", "设置密码", "验证密码",
+        "钱包密码", "资金密码", "二级密码", "口令密码",
         "锁屏密码", "pin码", "原密码", "新密码", "确认密码", "银行卡密码", "安全键盘",
-        "支付口令", "enter password", "payment password", "passcode", "unlock pin"
+        "支付口令", "enter password", "payment password", "passcode", "unlock pin",
+        "enter pin", "input pin", "security pin", "gesture password"
     )
+
+    /** Bare cues checked ONLY on editable/input nodes so non-editable text like '忘记密码' or 'Spine clinic' won't false-positive. */
+    private val EDITABLE_BARE_PASSWORD_CUES = listOf("密码", "口令", "pin", "pwd", "password", "passcode")
+    private val EDITABLE_PASSWORD_ALLOW_EXCEPTIONS = listOf("淘口令")
+    private val EDITABLE_BARE_PASSWORD_REGEX: Map<String, Regex> =
+        EDITABLE_BARE_PASSWORD_CUES
+            .filter { kw -> kw.all { it.code < 128 } }
+            .associateWith { kw -> Regex("(?<![a-z0-9])${Regex.escape(kw)}(?![a-z0-9])", RegexOption.IGNORE_CASE) }
 
     internal val PAYMENT_AND_AUTH_KEYWORDS = listOf(
         "确认支付", "立即支付", "去支付", "去付款", "立即付款", "确认付款",
@@ -56,7 +67,7 @@ object SafetyGuard {
                 Regex("(?<![a-z0-9])${Regex.escape(kw)}(?![a-z0-9])", RegexOption.IGNORE_CASE)
             }
 
-    /** Always-protected financial, payment, lockscreen, and password manager apps. */
+    /** Always-protected financial, payment, lockscreen, and password manager apps (15 banks / 16 bank packages + payment & vaults). */
     private val ALWAYS_PROTECTED_PACKAGES = listOf(
         "com.eg.android.AlipayGphone", // 支付宝
         "com.paypal.android.p2pmobile", // PayPal
@@ -86,10 +97,19 @@ object SafetyGuard {
         "com.google.android.gms.auth.cryptauth"
     )
 
-    /** Utility apps whose 0-9 digit buttons are NOT payment/PIN security keypads. */
-    private val NON_SECURITY_KEYPAD_PACKAGE_HINTS = listOf(
-        "calculator", "dialer", "contacts", "telecom", "incallui", "deskclock", "clock", "alarm"
+    private val PROTECTED_APP_NAME_HINTS = listOf(
+        "支付宝", "alipay", "paypal", "云闪付", "京东金融",
+        "bitwarden", "1password", "keepass",
+        "工商银行", "建设银行", "招商银行", "交通银行", "中国银行",
+        "农业银行", "邮储银行", "浦发银行", "兴业银行", "光大银行",
+        "民生银行", "广发银行", "中信银行", "华夏银行", "平安口袋银行", "平安银行"
     )
+
+    /** Exact dot-delimited package segments for non-financial utility apps (calculator/dialer/clock). */
+    private val NON_SECURITY_KEYPAD_SEGMENTS = setOf(
+        "calculator", "calculator2", "dialer", "contacts", "telecom", "incallui", "deskclock", "clock", "alarm", "alarmclock"
+    )
+    private val FINANCIAL_SEGMENT_BLOCKLIST = listOf("pay", "wallet", "bank", "finance", "cashier")
 
     /** WeChat payment / wallet / transfer activities are ALWAYS blocked regardless of settings. */
     private val WECHAT_PAYMENT_ACTIVITY_HINTS = listOf(
@@ -122,16 +142,84 @@ object SafetyGuard {
         }
     }
 
+    /** True when an editable/input field carries bare password cues like '密码'/'PIN'/'pwd' (ignoring '淘口令'). */
+    internal fun isEditablePasswordNode(editable: Boolean, probeRaw: String): Boolean {
+        if (!editable) return false
+        var normalized = probeRaw.lowercase()
+        if (normalized.isBlank()) return false
+        for (allow in EDITABLE_PASSWORD_ALLOW_EXCEPTIONS) {
+            normalized = normalized.replace(allow, "")
+        }
+        return EDITABLE_BARE_PASSWORD_CUES.any { cue ->
+            val rx = EDITABLE_BARE_PASSWORD_REGEX[cue]
+            if (rx != null) rx.containsMatchIn(normalized) else normalized.contains(cue)
+        }
+    }
+
+    /** Check whether launching a given package/app name is blocked as a protected financial or vault app. */
+    fun isProtectedAppLaunch(
+        packageName: String,
+        appName: String = "",
+        protectWeChatCompletely: Boolean = false
+    ): SafetyVerdict {
+        val pkgLow = packageName.trim().lowercase()
+        val nameLow = appName.trim().lowercase()
+
+        if (pkgLow.isNotBlank()) {
+            val matchedPkg = ALWAYS_PROTECTED_PACKAGES.firstOrNull { pkgLow.startsWith(it.lowercase()) }
+            if (matchedPkg != null) {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.PROTECTED_PACKAGE,
+                    reason = "拦截到启动受保护金融/密码管理应用（$matchedPkg），请由你本人手动打开操作。",
+                    matchedSignals = listOf("open_app:$matchedPkg")
+                )
+            }
+            if (protectWeChatCompletely && pkgLow == "com.tencent.mm") {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.PROTECTED_PACKAGE,
+                    reason = "你已开启「整包保护微信」，已拦截自动启动微信。",
+                    matchedSignals = listOf("open_app:com.tencent.mm")
+                )
+            }
+        }
+
+        if (nameLow.isNotBlank()) {
+            val matchedName = PROTECTED_APP_NAME_HINTS.firstOrNull { nameLow.contains(it) }
+            if (matchedName != null) {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.PROTECTED_PACKAGE,
+                    reason = "拦截到启动受保护金融/密码管理应用（$appName），请由你本人手动打开操作。",
+                    matchedSignals = listOf("open_app_name:$matchedName")
+                )
+            }
+            if (protectWeChatCompletely && (nameLow.contains("微信") || nameLow.contains("wechat"))) {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.PROTECTED_PACKAGE,
+                    reason = "你已开启「整包保护微信」，已拦截自动启动微信。",
+                    matchedSignals = listOf("open_app_name:wechat")
+                )
+            }
+        }
+        return SafetyVerdict.SAFE
+    }
+
     /** Classify a single node's probe text for full-tree scanning (shared logic with Stage-1/Stage-2). */
-    fun classifyNodeSignals(probeRaw: String): List<Pair<SafetyCategory, String>> {
+    fun classifyNodeSignals(probeRaw: String, editable: Boolean = false): List<Pair<SafetyCategory, String>> {
         val probe = probeRaw.lowercase()
         if (probe.isBlank()) return emptyList()
         val hits = mutableListOf<Pair<SafetyCategory, String>>()
         CAPTCHA_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
             hits.add(SafetyCategory.CAPTCHA_CHALLENGE to "captcha:$it")
         }
-        PASSWORD_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
-            hits.add(SafetyCategory.PASSWORD_FIELD to "password:$it")
+        val pwdHit = PASSWORD_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }
+        if (pwdHit != null) {
+            hits.add(SafetyCategory.PASSWORD_FIELD to "password:$pwdHit")
+        } else if (isEditablePasswordNode(editable, probe)) {
+            hits.add(SafetyCategory.PASSWORD_FIELD to "password:editable_cue")
         }
         PAYMENT_AND_AUTH_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
             hits.add(SafetyCategory.PAYMENT_OR_AUTH to "payment:$it")
@@ -142,10 +230,13 @@ object SafetyGuard {
         return hits
     }
 
-    /** True if the package is an excluded non-financial utility app (calculator, dialer, clock). */
+    /** True only when package has an exact utility segment (e.g. calculator/clock/dialer) and NO financial segment. */
     fun isNonSecurityKeypadPackage(packageName: String): Boolean {
-        val pkg = packageName.lowercase()
-        return NON_SECURITY_KEYPAD_PACKAGE_HINTS.any { pkg.contains(it) }
+        val pkg = packageName.trim().lowercase()
+        if (pkg.isBlank()) return false
+        val segments = pkg.split('.').filter { it.isNotBlank() }
+        if (segments.any { seg -> FINANCIAL_SEGMENT_BLOCKLIST.any { seg.contains(it) } }) return false
+        return segments.any { it in NON_SECURITY_KEYPAD_SEGMENTS }
     }
 
     /** True if text contains mobile numbers, landlines, ID cards, or bank card numbers (used for image masking). */
@@ -231,14 +322,19 @@ object SafetyGuard {
             }
         }
 
-        // 4. Explicit Android password input node
-        val passwordNodes = snapshot.elements.filter { it.isPassword }
+        // 4. Explicit Android password input node OR editable field carrying bare password cues ('密码'/'PIN'/'pwd')
+        val passwordNodes = snapshot.elements.filter {
+            it.isPassword || isEditablePasswordNode(it.editable, "${it.text} ${it.contentDesc} ${it.resourceId}")
+        }
         if (passwordNodes.isNotEmpty()) {
             return SafetyVerdict(
                 blocked = true,
                 category = SafetyCategory.PASSWORD_FIELD,
                 reason = "检测到密码输入框，为保护隐私不会上传截图也不会自动填写，请你手动输入后点击「继续」。",
-                matchedSignals = passwordNodes.map { "isPassword:${it.resourceId.ifBlank { it.id }}" }
+                matchedSignals = passwordNodes.map {
+                    if (it.isPassword) "isPassword:${it.resourceId.ifBlank { it.id }}"
+                    else "editablePwdCue:${it.resourceId.ifBlank { it.id }}"
+                }
             )
         }
 
@@ -294,7 +390,7 @@ object SafetyGuard {
             )
         }
 
-        // 7. Custom drawn 0-9 numeric payment / PIN keypad heuristic (excludes system calculator/dialer; covers 400-node scan)
+        // 7. Custom drawn 0-9 numeric payment / PIN keypad heuristic (excludes exact utility packages; covers 400-node scan)
         if (!isNonSecurityKeypadPackage(snapshot.packageName) &&
             (snapshot.fullTreeHasCustomKeypad || hasCustomNumericKeypad(snapshot.elements))
         ) {
@@ -349,7 +445,17 @@ object SafetyGuard {
             )
         }
 
-        // 11. Strict mode additional protections
+        // 11. Truncated tree fails closed in strict mode OR whenever a screenshot would be uploaded
+        if (snapshot.treeScanTruncated && (strictMode || !snapshot.screenshotBase64.isNullOrBlank())) {
+            return SafetyVerdict(
+                blocked = true,
+                category = SafetyCategory.TREE_TRUNCATED,
+                reason = "当前页面控件层级或节点数超出 400 节点安全扫描上限，无法确认未扫描区域是否含敏感元素，已按安全策略暂停。",
+                matchedSignals = listOf("TREE_SCAN_TRUNCATED")
+            )
+        }
+
+        // 12. Strict mode additional protections
         if (strictMode) {
             val destructiveHits = DESTRUCTIVE_KEYWORDS.filter { matchesKeyword(combinedText, it) }
             if (destructiveHits.isNotEmpty()) {
@@ -361,7 +467,7 @@ object SafetyGuard {
                 )
             }
 
-            // 12. Opaque WebView / Canvas with <= 1 readable text label (local text guard is blind)
+            // Opaque WebView / Canvas with <= 1 readable text label (local text guard is blind)
             val readableLabels = snapshot.elements.count { it.text.isNotBlank() || it.contentDesc.isNotBlank() }
             if (snapshot.hasOpaqueWebOrSurface && readableLabels <= 1) {
                 return SafetyVerdict(
@@ -371,31 +477,24 @@ object SafetyGuard {
                     matchedSignals = listOf("OPAQUE_WEBVIEW_ZERO_TEXT")
                 )
             }
-
-            // 13. Tree scan hit node/depth cap -> fail-closed when strict mode cannot verify remaining subtree
-            if (snapshot.treeScanTruncated) {
-                return SafetyVerdict(
-                    blocked = true,
-                    category = SafetyCategory.TREE_TRUNCATED,
-                    reason = "当前页面控件层级或节点数超出 400 节点安全扫描上限，无法确认未扫描区域是否含敏感元素，已按严格模式暂停。",
-                    matchedSignals = listOf("TREE_SCAN_TRUNCATED")
-                )
-            }
         }
 
         return SafetyVerdict.SAFE
     }
 
     /**
-     * Stage 2: Secondary validation on a FRESH snapshot right BEFORE dispatching any gesture.
+     * Stage 2: Secondary validation on a FRESH snapshot right BEFORE dispatching any action.
+     * - Blocks OpenApp targeting protected financial / vault apps (and WeChat when full lock enabled).
      * - Validates explicit elementId (rejects nonexistent IDs fail-closed).
+     * - Checks PASSWORD_KEYWORDS & editable password cues on action targets (especially InputText).
      * - Performs geometric hit-testing against BOTH prompt elements AND full-tree 400-node sensitive bounds.
-     * - In strict mode, blocks raw-coordinate clicks targeting blank/unmapped canvas areas.
+     * - In strict mode, blocks raw-coordinate clicks targeting blank/unmapped canvas areas and unmapped InputText.
      */
     fun inspectAction(
         action: AgentAction,
         snapshot: ScreenSnapshot,
-        strictMode: Boolean = true
+        strictMode: Boolean = true,
+        protectWeChatCompletely: Boolean = false
     ): SafetyVerdict {
         val candidates = LinkedHashSet<UiElement>()
         var rawCoordX: Int? = null
@@ -403,6 +502,14 @@ object SafetyGuard {
         val requestedId: Int?
 
         when (action) {
+            is AgentAction.OpenApp -> {
+                return isProtectedAppLaunch(
+                    packageName = action.packageName,
+                    appName = action.appName,
+                    protectWeChatCompletely = protectWeChatCompletely
+                )
+            }
+
             is AgentAction.Click -> {
                 requestedId = action.elementId
                 rawCoordX = action.x
@@ -428,6 +535,14 @@ object SafetyGuard {
                     candidates.add(found)
                 } else {
                     snapshot.elements.firstOrNull { it.editable }?.let { candidates.add(it) }
+                    if (candidates.isEmpty() && strictMode) {
+                        return SafetyVerdict(
+                            blocked = true,
+                            category = SafetyCategory.UNKNOWN_TARGET,
+                            reason = "严格模式下拦截了未指定目标控件且无法匹配可见输入框的输入操作，请手动确认。",
+                            matchedSignals = listOf("unmapped_input_target")
+                        )
+                    }
                 }
             }
 
@@ -484,6 +599,16 @@ object SafetyGuard {
             }
 
             val labelLower = "${target.text} ${target.contentDesc} ${target.resourceId} ${target.className}".lowercase()
+            val pwdHit = PASSWORD_KEYWORDS.firstOrNull { matchesKeyword(labelLower, it) }
+            if (pwdHit != null || isEditablePasswordNode(target.editable || action is AgentAction.InputText, labelLower)) {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.PASSWORD_FIELD,
+                    reason = "拦截到对疑似密码/PIN 输入控件「${target.label}」的操作请求，已暂停等待你手动输入。",
+                    matchedSignals = listOf("action_target_password_kw:${pwdHit ?: "editable_cue"}")
+                )
+            }
+
             val payHit = PAYMENT_AND_AUTH_KEYWORDS.firstOrNull { matchesKeyword(labelLower, it) }
             if (payHit != null) {
                 return SafetyVerdict(

@@ -148,4 +148,16 @@ class OpenAiClientHttpTest {
         }
         assertTrue("LAN plaintext HTTP must match network_security_config.xml", caught != null && caught.message!!.contains("HTTPS"))
     }
+
+    @Test
+    fun refusesUserinfoLoopbackBypassUrl() = runBlocking {
+        val client = OpenAiCompatibleClient("http://127.0.0.1:80@evil.example.com/v1", "sk-secret", "gpt-4o-mini")
+        var caught: IOException? = null
+        try {
+            client.decideNextAction("SYS", "PROMPT", null)
+        } catch (e: IOException) {
+            caught = e
+        }
+        assertTrue("Userinfo @ bypass URL MUST be refused", caught != null && caught.message!!.contains("HTTPS"))
+    }
 }

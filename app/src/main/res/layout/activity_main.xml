@@ -3,7 +3,8 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_paper"
-    android:fillViewport="true">
+    android:fillViewport="true"
+    android:filterTouchesWhenObscured="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -183,6 +184,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:hint="接口地址 Base URL"
+                android:importantForAutofill="no"
                 android:inputType="textUri"
                 android:textSize="13sp" />
 
@@ -192,6 +194,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:hint="模型名（如 qwen-vl-plus / gemini-2.5-flash）"
+                android:importantForAutofill="no"
                 android:inputType="text"
                 android:textSize="13sp" />
 
@@ -201,6 +204,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:hint="API Key（仅保存在本机，不经过任何第三方中转）"
+                android:importantForAutofill="no"
                 android:inputType="textPassword"
                 android:textSize="13sp" />
 
@@ -272,6 +276,8 @@
                 android:layout_marginTop="8dp"
                 android:gravity="top"
                 android:hint="例如：打开设置，进入显示与亮度，开启深色模式"
+                android:importantForAutofill="no"
+                android:inputType="textMultiLine"
                 android:minLines="2"
                 android:textSize="14sp" />
 

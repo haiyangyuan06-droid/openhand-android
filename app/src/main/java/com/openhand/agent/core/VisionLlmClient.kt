@@ -97,12 +97,12 @@ class OpenAiCompatibleClient(
 
     private class NonRetryableHttpException(message: String) : IOException(message)
 
-    /** Matches Android network_security_config.xml: plaintext HTTP is allowed ONLY for loopback. */
+    /** Matches Android network_security_config.xml: plaintext HTTP is allowed ONLY for strict loopback hosts without userinfo. */
     private fun isLoopbackUrl(url: String): Boolean {
-        val host = url.removePrefix("http://").removePrefix("HTTP://")
-            .substringBefore('/')
-            .substringBefore(':')
-            .lowercase()
+        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        if (uri.scheme?.equals("http", ignoreCase = true) != true) return false
+        if (uri.rawUserInfo != null || uri.rawAuthority.orEmpty().contains('@')) return false
+        val host = uri.host?.lowercase() ?: return false
         return host == "localhost" || host == "127.0.0.1"
     }
 

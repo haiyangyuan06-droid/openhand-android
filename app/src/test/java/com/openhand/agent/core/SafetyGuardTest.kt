@@ -338,4 +338,85 @@ class SafetyGuardTest {
         assertTrue(SafetyGuard.containsSensitivePii("+86 138 1234 5678"))
         assertFalse(SafetyGuard.containsSensitivePii("普通商品价格 99 元"))
     }
+
+    @Test
+    fun stage2BlocksProtectedOpenAppAndRespectsWeChatSwitch() {
+        val dummy = screen()
+        assertEquals(
+            SafetyCategory.PROTECTED_PACKAGE,
+            SafetyGuard.inspectAction(AgentAction.OpenApp(packageName = "com.eg.android.AlipayGphone"), dummy).category
+        )
+        assertEquals(
+            SafetyCategory.PROTECTED_PACKAGE,
+            SafetyGuard.inspectAction(AgentAction.OpenApp(appName = "工商银行"), dummy).category
+        )
+        assertEquals(
+            SafetyCategory.PROTECTED_PACKAGE,
+            SafetyGuard.inspectAction(AgentAction.OpenApp(appName = "Bitwarden"), dummy).category
+        )
+        assertFalse(
+            SafetyGuard.inspectAction(AgentAction.OpenApp(packageName = "com.tencent.mm"), dummy, protectWeChatCompletely = false).blocked
+        )
+        assertTrue(
+            SafetyGuard.inspectAction(AgentAction.OpenApp(packageName = "com.tencent.mm"), dummy, protectWeChatCompletely = true).blocked
+        )
+        assertFalse(
+            SafetyGuard.inspectAction(AgentAction.OpenApp(appName = "系统设置"), dummy).blocked
+        )
+    }
+
+    @Test
+    fun catchesEditableBarePasswordCuesWithoutFalsePositives() {
+        val customPwd = screen(elements = listOf(normalElement(1, "密码", editable = true, isPassword = false)))
+        val v1 = SafetyGuard.inspectScreen(customPwd, strictMode = false)
+        assertTrue(v1.blocked)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, v1.category)
+        assertEquals(
+            SafetyCategory.PASSWORD_FIELD,
+            SafetyGuard.inspectAction(AgentAction.InputText(1, "secret123"), customPwd, strictMode = false).category
+        )
+
+        val pinField = screen(elements = listOf(normalElement(2, "PIN", editable = true, isPassword = false)))
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectAction(AgentAction.InputText(2, "1234"), pinField).category)
+
+        // Non-editable "忘记密码" link and "Spine clinic" must NOT false-positive!
+        val forgotLink = screen(elements = listOf(normalElement(1, "忘记密码？", editable = false, clickable = true)))
+        assertFalse(SafetyGuard.inspectScreen(forgotLink, strictMode = true).blocked)
+
+        val spine = screen(elements = listOf(normalElement(1, "Spine clinic", editable = true)))
+        assertFalse(SafetyGuard.inspectScreen(spine, strictMode = true).blocked)
+
+        val taoKouling = screen(elements = listOf(normalElement(1, "淘口令搜索框", editable = true)))
+        assertFalse(SafetyGuard.inspectScreen(taoKouling, strictMode = true).blocked)
+
+        // Unmapped InputText fails closed in strict mode
+        val noEdit = screen(elements = listOf(normalElement(1, "普通文本", editable = false)))
+        assertEquals(SafetyCategory.UNKNOWN_TARGET, SafetyGuard.inspectAction(AgentAction.InputText(null, "hi"), noEdit, strictMode = true).category)
+    }
+
+    @Test
+    fun keypadAllowlistRequiresExactUtilitySegmentAndBlocksSpoofedFinancialPackage() {
+        assertTrue(SafetyGuard.isNonSecurityKeypadPackage("com.android.calculator2"))
+        assertTrue(SafetyGuard.isNonSecurityKeypadPackage("com.miui.calculator"))
+        assertFalse(SafetyGuard.isNonSecurityKeypadPackage("com.evil.calculatorpay"))
+        assertFalse(SafetyGuard.isNonSecurityKeypadPackage("com.evil.myclockbank"))
+
+        val spoofed = screen(pkg = "com.evil.calculatorpay", fullTreeKeypad = true)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectScreen(spoofed, strictMode = false).category)
+    }
+
+    @Test
+    fun truncatedTreeWithScreenshotAlwaysFailsClosedEvenWhenStrictModeOff() {
+        val snap = ScreenSnapshot(
+            packageName = "com.shop.app",
+            width = 1080,
+            height = 2400,
+            elements = listOf(normalElement(1, "商品列表")),
+            screenshotBase64 = "fakeBase64Screenshot",
+            treeScanTruncated = true
+        )
+        val v = SafetyGuard.inspectScreen(snap, strictMode = false)
+        assertTrue(v.blocked)
+        assertEquals(SafetyCategory.TREE_TRUNCATED, v.category)
+    }
 }

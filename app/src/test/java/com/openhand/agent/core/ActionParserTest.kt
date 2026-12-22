@@ -126,4 +126,12 @@ class ActionParserTest {
         assertTrue(act is AgentAction.Done)
         assertEquals("结果是 {OK}，共找到 3 家店", (act as AgentAction.Done).summary)
     }
+
+    @Test
+    fun capsInputTextLengthToTwoThousandChars() {
+        val longText = "A".repeat(3500)
+        val act = ActionParser.parse("""{"action":"input","id":2,"text":"$longText"}""", sampleSnapshot)
+        assertTrue(act is AgentAction.InputText)
+        assertEquals(2000, (act as AgentAction.InputText).text.length)
+    }
 }

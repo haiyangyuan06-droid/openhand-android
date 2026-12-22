@@ -63,7 +63,7 @@ object ActionParser {
 
             "input", "type", "input_text", "set_text" -> {
                 val id = optNullableInt(obj, "id") ?: optNullableInt(obj, "element_id")
-                val text = obj.optString("text", obj.optString("value", ""))
+                val text = obj.optString("text", obj.optString("value", "")).take(2000)
                 val submit = obj.optBoolean("submit", false)
                 if (text.isEmpty()) {
                     AgentAction.AskUser(reason = "模型请求输入文本但 text 为空")
