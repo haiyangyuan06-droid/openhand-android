@@ -53,6 +53,13 @@ data class UiElement(
     }
 }
 
+/** Geometric region of a sensitive UI node discovered during full-tree scan (even beyond the 60-node prompt cap). */
+data class SensitiveRegion(
+    val label: String,
+    val category: SafetyCategory,
+    val bounds: Bounds
+)
+
 /** Complete snapshot of the active phone screen at one step. */
 data class ScreenSnapshot(
     val packageName: String,
@@ -66,6 +73,12 @@ data class ScreenSnapshot(
     val screenshotCaptureFailed: Boolean = false,
     /** Sensitive signals collected across the FULL accessibility tree (not truncated at 60 nodes). */
     val fullTreeSensitiveSignals: List<String> = emptyList(),
+    /** Bounding boxes of sensitive nodes discovered across the FULL 400-node accessibility tree. */
+    val fullTreeSensitiveBounds: List<SensitiveRegion> = emptyList(),
+    /** True when full-tree 400-node scan detected a custom 0-9 numeric security keypad. */
+    val fullTreeHasCustomKeypad: Boolean = false,
+    /** True when accessibility traversal hit the 400-node or depth-35 cap (scan incomplete). */
+    val treeScanTruncated: Boolean = false,
     /** True when the active window hosts a WebView / SurfaceView / FlutterView where text tree may be blind. */
     val hasOpaqueWebOrSurface: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
@@ -75,6 +88,10 @@ data class ScreenSnapshot(
     /** Geometric hit-test for raw coordinate clicks so coordinate-only LLM actions cannot bypass Stage-2 checks. */
     fun elementsAt(x: Int, y: Int, marginPx: Int = 24): List<UiElement> =
         elements.filter { it.bounds.contains(x, y, marginPx) }
+
+    /** Geometric hit-test against full-tree sensitive regions (covers elements past the 60-node prompt cap). */
+    fun sensitiveRegionsAt(x: Int, y: Int, marginPx: Int = 24): List<SensitiveRegion> =
+        fullTreeSensitiveBounds.filter { it.bounds.contains(x, y, marginPx) }
 }
 
 enum class ScrollDirection { UP, DOWN, LEFT, RIGHT }
@@ -89,7 +106,10 @@ enum class SafetyCategory {
     OPAQUE_CANVAS_RISK,
     DESTRUCTIVE_ACTION,
     PROTECTED_PACKAGE,
-    FOREGROUND_CHANGED
+    FOREGROUND_CHANGED,
+    LAYOUT_SHIFTED,
+    UNKNOWN_TARGET,
+    TREE_TRUNCATED
 }
 
 /** Result of local safety inspection before LLM upload or gesture execution. */
@@ -176,6 +196,7 @@ data class AgentConfig(
     val stepDelayMs: Long = 1100L,
     val humanizeGestures: Boolean = true,
     val strictSafetyMode: Boolean = true,
+    val protectWeChatCompletely: Boolean = false,
     val offlineDemoMode: Boolean = false
 )
 

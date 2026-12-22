@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etModel: EditText
     private lateinit var spVisionMode: Spinner
     private lateinit var cbStrictSafety: CheckBox
+    private lateinit var cbProtectWeChat: CheckBox
     private lateinit var cbOfflineDemo: CheckBox
     private lateinit var etGoal: EditText
     private lateinit var tvRunStatus: TextView
@@ -70,6 +71,7 @@ class MainActivity : AppCompatActivity() {
         etModel = findViewById(R.id.et_model)
         spVisionMode = findViewById(R.id.sp_vision_mode)
         cbStrictSafety = findViewById(R.id.cb_strict_safety)
+        cbProtectWeChat = findViewById(R.id.cb_protect_wechat)
         cbOfflineDemo = findViewById(R.id.cb_offline_demo)
         etGoal = findViewById(R.id.et_goal)
         tvRunStatus = findViewById(R.id.tv_run_status)
@@ -96,6 +98,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
         cbStrictSafety.isChecked = cfg.strictSafetyMode
+        cbProtectWeChat.isChecked = cfg.protectWeChatCompletely
         cbOfflineDemo.isChecked = cfg.offlineDemoMode
     }
 
@@ -111,6 +114,7 @@ class MainActivity : AppCompatActivity() {
             model = etModel.text.toString().trim(),
             visionMode = mode,
             strictSafetyMode = cbStrictSafety.isChecked,
+            protectWeChatCompletely = cbProtectWeChat.isChecked,
             offlineDemoMode = cbOfflineDemo.isChecked
         )
     }
@@ -167,13 +171,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btn_save_cfg).setOnClickListener {
-            AgentRuntime.saveConfig(this, readConfigFromForm())
-            Toast.makeText(this, "模型与安全配置已保存", Toast.LENGTH_SHORT).show()
+            val res = AgentRuntime.saveConfig(this, readConfigFromForm())
+            if (res.ok) {
+                Toast.makeText(this, "模型与安全配置已保存", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, res.warning ?: "配置保存出现异常", Toast.LENGTH_LONG).show()
+            }
         }
 
         findViewById<Button>(R.id.btn_start_task).setOnClickListener {
             val cfg = readConfigFromForm()
-            AgentRuntime.saveConfig(this, cfg)
+            val saveRes = AgentRuntime.saveConfig(this, cfg)
+            if (!saveRes.ok && saveRes.warning != null) {
+                Toast.makeText(this, saveRes.warning, Toast.LENGTH_LONG).show()
+            }
 
             if (!OpenHandAccessibilityService.isConnected()) {
                 Toast.makeText(this, "请先开启 OpenHand 无障碍服务", Toast.LENGTH_LONG).show()

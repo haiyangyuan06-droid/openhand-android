@@ -50,8 +50,8 @@ class OpenAiCompatibleClient(
         screenshotBase64: String?
     ): String = withContext(Dispatchers.IO) {
         val cleanBase = baseUrl.trimEnd('/')
-        if (cleanBase.startsWith("http://", ignoreCase = true) && !isLocalOrLanUrl(cleanBase)) {
-            throw NonRetryableHttpException("安全限制：公网模型接口必须使用 HTTPS，禁止通过明文 HTTP 发送 API Key 与屏幕数据")
+        if (cleanBase.startsWith("http://", ignoreCase = true) && !isLoopbackUrl(cleanBase)) {
+            throw NonRetryableHttpException("安全限制：仅本机回环（localhost / 127.0.0.1）允许明文 HTTP，公网及局域网地址必须使用 HTTPS")
         }
         val endpoint = "$cleanBase/chat/completions"
         val bodyJson = buildRequestPayload(systemPrompt, userPrompt, screenshotBase64)
@@ -97,16 +97,13 @@ class OpenAiCompatibleClient(
 
     private class NonRetryableHttpException(message: String) : IOException(message)
 
-    private fun isLocalOrLanUrl(url: String): Boolean {
+    /** Matches Android network_security_config.xml: plaintext HTTP is allowed ONLY for loopback. */
+    private fun isLoopbackUrl(url: String): Boolean {
         val host = url.removePrefix("http://").removePrefix("HTTP://")
             .substringBefore('/')
             .substringBefore(':')
             .lowercase()
-        return host == "localhost" ||
-            host == "127.0.0.1" ||
-            host.startsWith("192.168.") ||
-            host.startsWith("10.") ||
-            Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host)
+        return host == "localhost" || host == "127.0.0.1"
     }
 
     internal fun buildRequestPayload(

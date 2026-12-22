@@ -66,7 +66,12 @@ object AgentRuntime {
         _accessibilityConnected.value = connected
     }
 
-    private fun securePrefs(context: Context): SharedPreferences? = runCatching {
+    data class SaveConfigResult(
+        val ok: Boolean,
+        val warning: String? = null
+    )
+
+    private fun securePrefs(context: Context): Result<SharedPreferences> = runCatching {
         val masterKey = MasterKey.Builder(context.applicationContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
@@ -77,21 +82,28 @@ object AgentRuntime {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
-    }.getOrNull()
+    }
 
     fun loadConfig(context: Context): AgentConfig {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val encrypted = securePrefs(context)
+        val encrypted = securePrefs(context).getOrNull()
 
-        // Seamless migration: move any legacy plaintext api_key into Keystore EncryptedSharedPreferences and scrub it
+        // Safe migration: ONLY scrub legacy plaintext api_key AFTER encrypted commit succeeds and verifies!
         var apiKey = encrypted?.getString("api_key", "").orEmpty()
         val legacyKey = sp.getString("api_key", "").orEmpty()
         if (legacyKey.isNotBlank()) {
             if (apiKey.isBlank()) {
                 apiKey = legacyKey
-                encrypted?.edit()?.putString("api_key", legacyKey)?.apply()
+                val migrated = encrypted != null &&
+                    encrypted.edit().putString("api_key", legacyKey).commit() &&
+                    encrypted.getString("api_key", "") == legacyKey
+                if (migrated) {
+                    sp.edit().remove("api_key").apply()
+                }
+            } else {
+                // Already safely present in encrypted store -> safe to remove legacy plaintext copy
+                sp.edit().remove("api_key").apply()
             }
-            sp.edit().remove("api_key").apply()
         }
 
         val visionStr = sp.getString("vision_mode", VisionMode.SMART.name) ?: VisionMode.SMART.name
@@ -104,26 +116,49 @@ object AgentRuntime {
             stepDelayMs = sp.getLong("step_delay_ms", 1100L),
             humanizeGestures = sp.getBoolean("humanize_gestures", true),
             strictSafetyMode = sp.getBoolean("strict_safety_mode", true),
+            protectWeChatCompletely = sp.getBoolean("protect_wechat_completely", false),
             offlineDemoMode = sp.getBoolean("offline_demo_mode", false)
         )
     }
 
-    fun saveConfig(context: Context, config: AgentConfig) {
+    fun saveConfig(context: Context, config: AgentConfig): SaveConfigResult {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        sp.edit()
+        val cleanKey = config.apiKey.trim()
+
+        val secRes = securePrefs(context)
+        val encrypted = secRes.getOrNull()
+        var keySaved = false
+        var warning: String? = null
+
+        if (encrypted != null) {
+            keySaved = encrypted.edit().putString("api_key", cleanKey).commit()
+            if (!keySaved && cleanKey.isNotBlank()) {
+                warning = "警告：Android Keystore 加密写入失败，API Key 未能保存，请检查系统安全设置后重试。"
+            }
+        } else if (cleanKey.isNotBlank()) {
+            val err = secRes.exceptionOrNull()?.javaClass?.simpleName ?: "KeystoreError"
+            warning = "警告：本机 Android Keystore 不可用（$err），为避免明文泄露未保存 API Key；仅保留本次内存会话。"
+        } else {
+            keySaved = true
+        }
+
+        val editor = sp.edit()
             .putString("base_url", config.baseUrl.trim())
-            .remove("api_key") // Never store API Key in plaintext SharedPreferences
             .putString("model", config.model.trim())
             .putString("vision_mode", config.visionMode.name)
             .putInt("max_steps", config.maxSteps)
             .putLong("step_delay_ms", config.stepDelayMs)
             .putBoolean("humanize_gestures", config.humanizeGestures)
             .putBoolean("strict_safety_mode", config.strictSafetyMode)
+            .putBoolean("protect_wechat_completely", config.protectWeChatCompletely)
             .putBoolean("offline_demo_mode", config.offlineDemoMode)
-            .apply()
 
-        securePrefs(context)?.edit()
-            ?.putString("api_key", config.apiKey.trim())
-            ?.apply()
+        // Only scrub legacy plaintext api_key when encrypted storage succeeded (or user cleared the key)
+        if (keySaved || cleanKey.isEmpty()) {
+            editor.remove("api_key")
+        }
+        editor.apply()
+
+        return SaveConfigResult(ok = warning == null, warning = warning)
     }
 }

@@ -417,4 +417,162 @@ class AgentControllerSimulationTest {
         assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
         assertTrue(controller.state.value.statusMessage.contains("HTTP 401"))
     }
+
+    @Test
+    fun rebindsShiftedElementCoordinatesInsteadOfClickingStalePosition() = runTest {
+        // Exact ChatGPT 6.3 P0 PoC:
+        // Decision snapshot: "查看目录" is at y=210.
+        // Pre-execution fresh snapshot: "查看书评" now occupies y=210, while "查看目录" shifted to y=710.
+        // Controller MUST re-bind and dispatch y=710 (NOT stale y=210)!
+        var captureCount = 0
+        var dispatchedAction: AgentAction.Click? = null
+        var dispatchedLabel = ""
+
+        val snap1 = ScreenSnapshot(
+            packageName = "com.reader.app",
+            activityName = "BookActivity",
+            width = 1080,
+            height = 2400,
+            elements = listOf(
+                UiElement(1, text = "查看目录", className = "android.widget.Button", bounds = Bounds(100, 170, 900, 250), clickable = true),
+                UiElement(2, text = "字体设置", className = "android.widget.Button", bounds = Bounds(100, 300, 900, 380), clickable = true),
+                UiElement(3, text = "夜间模式", className = "android.widget.Button", bounds = Bounds(100, 430, 900, 510), clickable = true),
+                UiElement(4, text = "听书", className = "android.widget.Button", bounds = Bounds(100, 560, 900, 640), clickable = true)
+            )
+        )
+        val snap2 = ScreenSnapshot(
+            packageName = "com.reader.app",
+            activityName = "BookActivity",
+            width = 1080,
+            height = 2400,
+            elements = listOf(
+                UiElement(1, text = "查看书评", className = "android.widget.Button", bounds = Bounds(100, 170, 900, 250), clickable = true),
+                UiElement(2, text = "查看目录", className = "android.widget.Button", bounds = Bounds(100, 670, 900, 750), clickable = true),
+                UiElement(3, text = "字体设置", className = "android.widget.Button", bounds = Bounds(100, 800, 900, 880), clickable = true),
+                UiElement(4, text = "听书", className = "android.widget.Button", bounds = Bounds(100, 930, 900, 1010), clickable = true)
+            )
+        )
+
+        var llmCalls = 0
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
+                    captureCount++
+                    return if (captureCount == 1) snap1 else snap2
+                }
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    val c = action as AgentAction.Click
+                    dispatchedAction = c
+                    dispatchedLabel = snapshot.elementsAt(c.x!!, c.y!!, 0).firstOrNull()?.label.orEmpty()
+                    return ExecutionResult(true, "clicked $dispatchedLabel at y=${c.y}")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                        llmCalls++
+                        return if (llmCalls == 1) {
+                            """{"action":"click","id":1,"reason":"查看目录"}"""
+                        } else {
+                            """{"action":"done","summary":"已打开目录"}"""
+                        }
+                    }
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("查看目录", baseConfig)
+        advanceUntilIdle()
+
+        assertEquals(AgentRunStatus.COMPLETED, controller.state.value.status)
+        assertTrue(dispatchedAction != null)
+        assertEquals("Must click rebound fresh y=710, NEVER stale y=210", 710, dispatchedAction!!.y)
+        assertEquals(2, dispatchedAction!!.elementId)
+        assertEquals("查看目录", dispatchedLabel)
+    }
+
+    @Test
+    fun pausesWithLayoutShiftedWhenTargetElementDisappearsDuringLlmCall() = runTest {
+        var captureCount = 0
+        var executorInvoked = false
+        val snap1 = ScreenSnapshot(
+            packageName = "com.reader.app",
+            activityName = "BookActivity",
+            width = 1080,
+            height = 2400,
+            elements = listOf(
+                UiElement(1, text = "查看目录", className = "android.widget.Button", bounds = Bounds(100, 170, 900, 250), clickable = true),
+                UiElement(2, text = "设置", className = "android.widget.Button", bounds = Bounds(100, 300, 900, 380), clickable = true)
+            )
+        )
+        val snap2 = ScreenSnapshot(
+            packageName = "com.reader.app",
+            activityName = "BookActivity",
+            width = 1080,
+            height = 2400,
+            elements = listOf(
+                UiElement(1, text = "立即开通会员", className = "android.widget.Button", bounds = Bounds(100, 170, 900, 250), clickable = true)
+            )
+        )
+
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
+                    captureCount++
+                    return if (captureCount == 1) snap1 else snap2
+                }
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    executorInvoked = true
+                    return ExecutionResult(true, "should never happen")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                        return """{"action":"click","id":1,"reason":"查看目录"}"""
+                    }
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("查看目录", baseConfig)
+        advanceUntilIdle()
+
+        assertFalse("Executor MUST NOT run when target button disappeared", executorInvoked)
+        assertEquals(AgentRunStatus.PAUSED_FOR_USER, controller.state.value.status)
+        assertEquals(SafetyCategory.LAYOUT_SHIFTED, controller.state.value.pauseCategory)
+        controller.emergencyStop()
+    }
+
+    @Test
+    fun offlineDemoFailsHonestlyWhenGestureExecutorReturnsFailure() = runTest {
+        // Regression test for ChatGPT 6.3 P0: failing gesture in offline demo MUST end in ERROR, NEVER COMPLETED!
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean) =
+                    ScreenSnapshot("com.demo", "Page", 1080, 2400, listOf(el(1, "A"), el(2, "B"), el(3, "C"), el(4, "D")))
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot) =
+                    ExecutionResult(false, "滑动失败（无障碍手势被系统拦截）")
+            },
+            llmFactory = { OfflineDemoLlmClient() },
+            scope = this,
+            delayFn = {}
+        )
+
+        controller.startTask("测试无障碍通道", baseConfig.copy(apiKey = "", offlineDemoMode = true))
+        advanceUntilIdle()
+
+        assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
+        assertTrue(controller.state.value.statusMessage.contains("离线演示失败"))
+    }
 }

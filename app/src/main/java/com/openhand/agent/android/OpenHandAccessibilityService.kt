@@ -92,7 +92,12 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         val elements = mutableListOf<UiElement>()
         val seenKeys = HashSet<String>()
         val sensitiveSignals = mutableListOf<String>()
+        val sensitiveBounds = mutableListOf<com.openhand.agent.core.SensitiveRegion>()
+        val piiBounds = mutableListOf<Bounds>()
+        val keypadDigits = HashSet<Char>()
+        var hasSecurityKeypadCue = false
         var hasOpaqueWebOrSurface = false
+        var truncated = false
         var visitedNodes = 0
     }
 
@@ -124,7 +129,11 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
                     isFullBlack = blackout.isFullBlack
                     isPartialBlack = blackout.isPartialBlack
                     if (!isFullBlack && !isPartialBlack) {
-                        screenshotB64 = SomAnnotator.annotateAndCompress(bmp, scan.elements)
+                        screenshotB64 = SomAnnotator.annotateAndCompress(
+                            source = bmp,
+                            elements = scan.elements,
+                            extraPiiBounds = scan.piiBounds
+                        )
                     }
                     bmp.recycle()
                 }
@@ -132,6 +141,10 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
                 FloatingHudService.setOverlayVisible(true)
             }
         }
+
+        val fullTreeKeypad = !SafetyGuard.isNonSecurityKeypadPackage(pkg) &&
+            scan.keypadDigits.size >= 8 &&
+            scan.hasSecurityKeypadCue
 
         return ScreenSnapshot(
             packageName = pkg,
@@ -144,6 +157,9 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             isPartialBlackScreen = isPartialBlack,
             screenshotCaptureFailed = captureFailed,
             fullTreeSensitiveSignals = scan.sensitiveSignals.distinct(),
+            fullTreeSensitiveBounds = scan.sensitiveBounds,
+            fullTreeHasCustomKeypad = fullTreeKeypad,
+            treeScanTruncated = scan.truncated,
             hasOpaqueWebOrSurface = scan.hasOpaqueWebOrSurface
         )
     }
@@ -177,7 +193,7 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
 
             is AgentAction.InputText -> {
                 val ok = performInputText(action, snapshot, humanize)
-                ExecutionResult(ok, if (ok) "已输入「${action.text}」" else "未能定位输入框，输入失败")
+                ExecutionResult(ok, if (ok) "已输入「${SafetyGuard.redactSensitiveText(action.text)}」" else "未能定位输入框，输入失败")
             }
 
             is AgentAction.Scroll -> {
@@ -206,9 +222,9 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
     }
 
     /**
-     * Walks up to MAX_SAFETY_SCAN_NODES (400) for safety signals while keeping LLM prompt
-     * elements capped at MAX_PROMPT_ELEMENTS (60). Sensitive elements deep in complex UI trees
-     * (Taobao/WeChat/WebView) can no longer hide past node #60.
+     * Walks up to MAX_SAFETY_SCAN_NODES (400) for safety signals, sensitive bounds,
+     * PII image redaction bounds, and custom 0-9 keypad detection while keeping LLM prompt
+     * elements capped at MAX_PROMPT_ELEMENTS (60).
      */
     private fun scanTree(
         node: AccessibilityNodeInfo,
@@ -217,7 +233,10 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         screenH: Int,
         depth: Int
     ) {
-        if (depth > 35 || ctx.visitedNodes >= MAX_SAFETY_SCAN_NODES) return
+        if (depth > 35 || ctx.visitedNodes >= MAX_SAFETY_SCAN_NODES) {
+            ctx.truncated = true
+            return
+        }
         if (!node.isVisibleToUser) return
         ctx.visitedNodes++
 
@@ -226,6 +245,16 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         val resId = node.viewIdResourceName.orEmpty()
         val cls = node.className?.toString().orEmpty()
         val isPassword = node.isPassword
+        val clickable = node.isClickable
+
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val bounds = Bounds(
+            rect.left.coerceIn(0, screenW),
+            rect.top.coerceIn(0, screenH),
+            rect.right.coerceIn(0, screenW),
+            rect.bottom.coerceIn(0, screenH)
+        )
 
         // Detect opaque WebView / SurfaceView / Flutter containers
         val clsLow = cls.lowercase()
@@ -233,37 +262,53 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             ctx.hasOpaqueWebOrSurface = true
         }
 
-        // Full-tree safety scan (never truncated at 60 elements!)
-        if (isPassword) {
-            ctx.sensitiveSignals.add("password:${resId.ifBlank { "node_${ctx.visitedNodes}" }}")
+        // Full-tree custom 0-9 numeric keypad tracking (eliminates 60-node keypad blind spot)
+        if (clickable && text.length == 1 && text[0] in '0'..'9') {
+            ctx.keypadDigits.add(text[0])
         }
         val probe = "$text $desc ${resId.substringAfterLast('/')} ${cls.substringAfterLast('.')}".lowercase()
-        if (probe.isNotBlank()) {
-            SafetyGuard.CAPTCHA_KEYWORDS.firstOrNull { probe.contains(it) }?.let {
-                ctx.sensitiveSignals.add("captcha:$it")
+        if (!ctx.hasSecurityKeypadCue && probe.isNotBlank()) {
+            if (SafetyGuard.SECURITY_KEYPAD_CUES.any { SafetyGuard.matchesKeyword(probe, it) }) {
+                ctx.hasSecurityKeypadCue = true
             }
-            SafetyGuard.PASSWORD_KEYWORDS.firstOrNull { probe.contains(it) }?.let {
-                ctx.sensitiveSignals.add("password:$it")
+        }
+
+        // Full-tree PII bounds collection for image pixel redaction
+        if (bounds.isValid && (isPassword || SafetyGuard.containsSensitivePii(text) || SafetyGuard.containsSensitivePii(desc))) {
+            ctx.piiBounds.add(bounds)
+        }
+
+        // Full-tree safety scan + sensitive geometric regions (never truncated at 60 elements!)
+        if (isPassword) {
+            val sig = "password:${resId.ifBlank { "node_${ctx.visitedNodes}" }}"
+            ctx.sensitiveSignals.add(sig)
+            if (bounds.isValid) {
+                ctx.sensitiveBounds.add(
+                    com.openhand.agent.core.SensitiveRegion(
+                        label = text.ifBlank { desc.ifBlank { "密码框" } },
+                        category = com.openhand.agent.core.SafetyCategory.PASSWORD_FIELD,
+                        bounds = bounds
+                    )
+                )
             }
-            SafetyGuard.PAYMENT_AND_AUTH_KEYWORDS.firstOrNull { probe.contains(it) }?.let {
-                ctx.sensitiveSignals.add("payment:$it")
-            }
-            SafetyGuard.DESTRUCTIVE_KEYWORDS.firstOrNull { probe.contains(it) }?.let {
-                ctx.sensitiveSignals.add("destructive:$it")
+        }
+
+        val hits = SafetyGuard.classifyNodeSignals(probe)
+        for ((cat, sig) in hits) {
+            ctx.sensitiveSignals.add(sig)
+            if (bounds.isValid) {
+                ctx.sensitiveBounds.add(
+                    com.openhand.agent.core.SensitiveRegion(
+                        label = text.ifBlank { desc.ifBlank { sig } },
+                        category = cat,
+                        bounds = bounds
+                    )
+                )
             }
         }
 
         // Collect interactive/visible elements for LLM prompt (capped at 60)
         if (ctx.elements.size < MAX_PROMPT_ELEMENTS) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            val bounds = Bounds(
-                rect.left.coerceIn(0, screenW),
-                rect.top.coerceIn(0, screenH),
-                rect.right.coerceIn(0, screenW),
-                rect.bottom.coerceIn(0, screenH)
-            )
-            val clickable = node.isClickable
             val editable = node.isEditable
             val scrollable = node.isScrollable
 

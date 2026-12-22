@@ -115,4 +115,27 @@ class StuckDetectorAndPromptTest {
         assertTrue(prompt.contains("请换个按钮"))
         assertTrue(PromptBuilder.SYSTEM_PROMPT.contains("严禁尝试破解或绕过验证码"))
     }
+
+    @Test
+    fun promptRedactsPiiInGoalHistoryAndStuckHint() {
+        val snap = makeSnap(labels = listOf("联系人 13812345678", "银行卡 6222 0212 3456 7890 123"))
+        val hist = listOf(
+            StepRecord(1, "abc", "输入「+86 139 8765 4321」", "已输入 010-66668888", false, 80L)
+        )
+        val prompt = PromptBuilder.buildUserPrompt(
+            goal = "把手机号 13812345678 和卡号 6222 0212 3456 7890 123 填进备注",
+            snapshot = snap,
+            history = hist,
+            stepIndex = 2,
+            maxSteps = 10,
+            stuckHint = "勿重复提交 110101199001011234",
+            includeVision = false
+        )
+        assertFalse(prompt.contains("13812345678"))
+        assertFalse(prompt.contains("8765 4321"))
+        assertFalse(prompt.contains("66668888"))
+        assertFalse(prompt.contains("0212 3456"))
+        assertFalse(prompt.contains("110101199001011234"))
+        assertTrue(prompt.contains("138****5678"))
+    }
 }

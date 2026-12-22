@@ -33,6 +33,9 @@ class SafetyGuardTest {
         partialBlack: Boolean = false,
         captureFailed: Boolean = false,
         fullTreeSignals: List<String> = emptyList(),
+        fullTreeBounds: List<SensitiveRegion> = emptyList(),
+        fullTreeKeypad: Boolean = false,
+        truncated: Boolean = false,
         hasOpaqueWeb: Boolean = false
     ) = ScreenSnapshot(
         packageName = pkg,
@@ -44,6 +47,9 @@ class SafetyGuardTest {
         isPartialBlackScreen = partialBlack,
         screenshotCaptureFailed = captureFailed,
         fullTreeSensitiveSignals = fullTreeSignals,
+        fullTreeSensitiveBounds = fullTreeBounds,
+        fullTreeHasCustomKeypad = fullTreeKeypad,
+        treeScanTruncated = truncated,
         hasOpaqueWebOrSurface = hasOpaqueWeb
     )
 
@@ -78,32 +84,107 @@ class SafetyGuardTest {
     }
 
     @Test
-    fun blocksAlipayBitwarden1PasswordAndWeChatPayment() {
+    fun fullTreeSensitiveSignalsOrderDoesNotHidePaymentBehindDestructive() {
+        // Regression test for ChatGPT 6.3: swapping signal order must NEVER allow payment through when strictMode=false
+        val snap1 = screen(fullTreeSignals = listOf("destructive:永久注销", "payment:去付款"))
+        val snap2 = screen(fullTreeSignals = listOf("payment:去付款", "destructive:永久注销"))
+
+        val v1 = SafetyGuard.inspectScreen(snap1, strictMode = false)
+        val v2 = SafetyGuard.inspectScreen(snap2, strictMode = false)
+        assertTrue(v1.blocked)
+        assertTrue(v2.blocked)
+        assertEquals(SafetyCategory.PAYMENT_OR_AUTH, v1.category)
+        assertEquals(SafetyCategory.PAYMENT_OR_AUTH, v2.category)
+    }
+
+    @Test
+    fun blocksAlipayBitwarden1PasswordAndGranularWeChatProtection() {
         assertTrue(SafetyGuard.inspectScreen(screen(pkg = "com.eg.android.AlipayGphone"), strictMode = false).blocked)
         assertTrue(SafetyGuard.inspectScreen(screen(pkg = "com.x8bit.bitwarden"), strictMode = false).blocked)
         assertTrue(SafetyGuard.inspectScreen(screen(pkg = "com.onepassword.android"), strictMode = false).blocked)
 
-        // WeChat payment activity is ALWAYS blocked even when strictMode=false
+        // WeChat payment activity is ALWAYS blocked regardless of settings
         val wxPay = SafetyGuard.inspectScreen(
             screen(pkg = "com.tencent.mm", act = "com.tencent.mm.plugin.wallet.pay.ui.WalletPayUI"),
-            strictMode = false
+            strictMode = false,
+            protectWeChatCompletely = false
         )
         assertTrue(wxPay.blocked)
         assertEquals(SafetyCategory.PAYMENT_OR_AUTH, wxPay.category)
 
-        // Whole WeChat is protected by default in strictMode=true, allowed for non-pay screens when strictMode=false
-        assertTrue(SafetyGuard.inspectScreen(screen(pkg = "com.tencent.mm", act = "LauncherUI"), strictMode = true).blocked)
-        assertFalse(SafetyGuard.inspectScreen(screen(pkg = "com.tencent.mm", act = "LauncherUI"), strictMode = false).blocked)
+        // Normal WeChat chat allowed by default unless protectWeChatCompletely=true
+        val wxChat = screen(pkg = "com.tencent.mm", act = "LauncherUI", elements = listOf(normalElement(1, "晚上吃什么")))
+        assertFalse(SafetyGuard.inspectScreen(wxChat, strictMode = true, protectWeChatCompletely = false).blocked)
+        assertTrue(SafetyGuard.inspectScreen(wxChat, strictMode = true, protectWeChatCompletely = true).blocked)
+
+        // WeChat chat transfer / red packet ALWAYS blocked even when protectWeChatCompletely=false!
+        val wxTransfer = screen(pkg = "com.tencent.mm", act = "LauncherUI", elements = listOf(normalElement(1, "微信转账 ¥500")))
+        assertTrue(SafetyGuard.inspectScreen(wxTransfer, strictMode = false, protectWeChatCompletely = false).blocked)
+        val wxRedPacket = screen(pkg = "com.tencent.mm", act = "LauncherUI", elements = listOf(normalElement(1, "发红包")))
+        assertTrue(SafetyGuard.inspectScreen(wxRedPacket, strictMode = false, protectWeChatCompletely = false).blocked)
     }
 
     @Test
     fun blocksCustomDrawnNumericSecurityKeypad() {
         val digits = (0..9).map { d ->
             normalElement(d + 1, d.toString(), bounds = Bounds(100 + (d % 3) * 200, 1500 + (d / 3) * 150, 280 + (d % 3) * 200, 1620 + (d / 3) * 150))
-        } + normalElement(11, "安全键盘删除", resId = "com.app:id/safe_keyboard_del")
+        } + normalElement(11, "安全键盘", resId = "com.app:id/safe_keyboard_del")
         val verdict = SafetyGuard.inspectScreen(screen(elements = digits), strictMode = false)
         assertTrue(verdict.blocked)
         assertEquals(SafetyCategory.PASSWORD_FIELD, verdict.category)
+    }
+
+    @Test
+    fun doesNotFalsePositiveOnHotpotTaobaoPendingPayTaoKoulingOrCalculatorKeypad() {
+        // Regression test for Hark's 4 real-world false-positive probes!
+        // 1. "Hotpot" must NOT trigger "otp"
+        val hotpot = screen(elements = listOf(normalElement(1, "Hotpot restaurant nearby"), normalElement(2, "Spine clinic")))
+        assertFalse("Hotpot must not trigger otp", SafetyGuard.inspectScreen(hotpot, strictMode = true).blocked)
+
+        // 2. Taobao "我的" page with "待付款" status badge must NOT trigger payment block
+        val taobaoMine = screen(pkg = "com.taobao.taobao", elements = listOf(normalElement(1, "待付款"), normalElement(2, "待发货"), normalElement(3, "待收货")))
+        assertFalse("待付款 badge must not block Taobao Mine page", SafetyGuard.inspectScreen(taobaoMine, strictMode = true).blocked)
+
+        // 3. Chat mentioning "淘口令" must NOT trigger captcha block
+        val chat = screen(pkg = "com.tencent.mm", act = "LauncherUI", elements = listOf(normalElement(1, "我发你一个淘口令看看")))
+        assertFalse("淘口令 must not trigger captcha", SafetyGuard.inspectScreen(chat, strictMode = true).blocked)
+
+        // 4. System calculator 0-9 keypad with "删除" button must NOT be mistaken for payment keypad
+        val calcDigits = (0..9).map { d ->
+            normalElement(d + 1, d.toString())
+        } + normalElement(11, "删除")
+        val calc = screen(pkg = "com.android.calculator2", elements = calcDigits)
+        assertFalse("System calculator keypad must not be blocked", SafetyGuard.inspectScreen(calc, strictMode = true).blocked)
+    }
+
+    @Test
+    fun blocksBuyNowOneClickAndMajorChineseBanksIncludingPsbc() {
+        // Regression test for Hark's missed attack probes
+        for (txt in listOf("Buy Now", "一键购买", "立即支付", "去付款", "去支付", "提交订单", "确认转账")) {
+            val v = SafetyGuard.inspectScreen(screen(elements = listOf(normalElement(1, txt))), strictMode = false)
+            assertTrue("Should block payment wording: $txt", v.blocked)
+            assertEquals(SafetyCategory.PAYMENT_OR_AUTH, v.category)
+        }
+
+        for (bankPkg in listOf("com.yitong.mbank.psbc", "cn.com.spdb.mobilebank.per", "com.cib.cibmb", "com.ecitic.bank.mobile")) {
+            val v = SafetyGuard.inspectScreen(screen(pkg = bankPkg), strictMode = false)
+            assertTrue("Should block bank package: $bankPkg", v.blocked)
+            assertEquals(SafetyCategory.PROTECTED_PACKAGE, v.category)
+        }
+    }
+
+    @Test
+    fun blocksFullTreeCustomKeypadAndTruncatedTreeInStrictMode() {
+        val deepKeypad = screen(pkg = "com.shop.app", fullTreeKeypad = true)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectScreen(deepKeypad, strictMode = false).category)
+
+        // Calculator excluded even if fullTreeHasCustomKeypad flag were set
+        val calcKeypad = screen(pkg = "com.miui.calculator", fullTreeKeypad = true)
+        assertFalse(SafetyGuard.inspectScreen(calcKeypad, strictMode = true).blocked)
+
+        val trunc = screen(elements = listOf(normalElement(1, "普通商品")), truncated = true)
+        assertEquals(SafetyCategory.TREE_TRUNCATED, SafetyGuard.inspectScreen(trunc, strictMode = true).category)
+        assertFalse(SafetyGuard.inspectScreen(trunc, strictMode = false).blocked)
     }
 
     @Test
@@ -132,19 +213,10 @@ class SafetyGuardTest {
 
     @Test
     fun blocksExpandedChineseAndEnglishCaptchaTerms() {
-        for (txt in listOf("验证码", "动态码", "请向右拖动滑块", "OTP 校验", "2FA token", "Cloudflare Turnstile")) {
+        for (txt in listOf("验证码", "动态码", "动态口令", "请向右拖动滑块", "OTP 校验", "2FA token", "Cloudflare Turnstile")) {
             val verdict = SafetyGuard.inspectScreen(screen(elements = listOf(normalElement(1, txt))), strictMode = false)
             assertTrue("Should block captcha text: $txt", verdict.blocked)
             assertEquals(SafetyCategory.CAPTCHA_CHALLENGE, verdict.category)
-        }
-    }
-
-    @Test
-    fun blocksExpandedPaymentButtons() {
-        for (txt in listOf("确认支付", "去付款", "去支付", "提交订单", "付款")) {
-            val verdict = SafetyGuard.inspectScreen(screen(elements = listOf(normalElement(1, txt))), strictMode = false)
-            assertTrue("Should block payment button: $txt", verdict.blocked)
-            assertEquals(SafetyCategory.PAYMENT_OR_AUTH, verdict.category)
         }
     }
 
@@ -181,7 +253,6 @@ class SafetyGuardTest {
 
     @Test
     fun stage2BlocksRawCoordinateClickBypassWithoutElementId() {
-        // Regression test for Gemini #1: LLM omits elementId and sends raw (x, y) over a pay button!
         val payBounds = Bounds(400, 1750, 700, 1870)
         val snap = screen(
             elements = listOf(
@@ -190,9 +261,44 @@ class SafetyGuardTest {
             )
         )
         val rawCoordClick = AgentAction.Click(elementId = null, x = 540, y = 1800, reason = "click bottom button")
-        val verdict = SafetyGuard.inspectAction(rawCoordClick, snap)
+        val verdict = SafetyGuard.inspectAction(rawCoordClick, snap, strictMode = true)
         assertTrue("Stage-2 MUST catch coordinate-only click hitting payment button", verdict.blocked)
         assertEquals(SafetyCategory.PAYMENT_OR_AUTH, verdict.category)
+    }
+
+    @Test
+    fun stage2BlocksDeepFullTreeSensitiveBoundsBeyond60Nodes() {
+        // Regression test for ChatGPT 6.3: sensitive button beyond 60-node prompt cap still caught by coordinate hit-test!
+        val deepPayRegion = SensitiveRegion(
+            label = "立即支付",
+            category = SafetyCategory.PAYMENT_OR_AUTH,
+            bounds = Bounds(300, 1900, 780, 2040)
+        )
+        val snap = screen(
+            elements = listOf(normalElement(1, "商品介绍", bounds = Bounds(100, 200, 900, 300))),
+            fullTreeBounds = listOf(deepPayRegion)
+        )
+        val click = AgentAction.Click(elementId = null, x = 540, y = 1960)
+        val verdict = SafetyGuard.inspectAction(click, snap, strictMode = false)
+        assertTrue(verdict.blocked)
+        assertEquals(SafetyCategory.PAYMENT_OR_AUTH, verdict.category)
+    }
+
+    @Test
+    fun stage2BlocksNonexistentElementIdAndBlankCanvasRawCoordInStrictMode() {
+        // Regression test for Hark: unknown elementId and unmapped blank-area coordinate clicks must fail closed
+        val snap = screen(elements = listOf(normalElement(1, "搜索商品", bounds = Bounds(100, 100, 900, 200))))
+
+        val badId = SafetyGuard.inspectAction(AgentAction.Click(elementId = 999, x = 500, y = 150), snap, strictMode = false)
+        assertTrue(badId.blocked)
+        assertEquals(SafetyCategory.UNKNOWN_TARGET, badId.category)
+
+        val blankCoordStrict = SafetyGuard.inspectAction(AgentAction.Click(elementId = null, x = 500, y = 1800), snap, strictMode = true)
+        assertTrue("Strict mode must block unmapped blank canvas click", blankCoordStrict.blocked)
+        assertEquals(SafetyCategory.UNKNOWN_TARGET, blankCoordStrict.category)
+
+        val blankCoordRelaxed = SafetyGuard.inspectAction(AgentAction.Click(elementId = null, x = 500, y = 1800), snap, strictMode = false)
+        assertFalse(blankCoordRelaxed.blocked)
     }
 
     @Test
@@ -201,7 +307,6 @@ class SafetyGuardTest {
         val snap = screen(
             elements = listOf(normalElement(5, "", editable = true, isPassword = true, bounds = pwdBounds))
         )
-        // Click 10px outside border (within 24px safety margin)
         val verdict = SafetyGuard.inspectAction(AgentAction.Click(elementId = null, x = 500, y = 710), snap)
         assertTrue(verdict.blocked)
         assertEquals(SafetyCategory.PASSWORD_FIELD, verdict.category)
@@ -220,12 +325,17 @@ class SafetyGuardTest {
     }
 
     @Test
-    fun redactsPhoneIdAndBankCardNumbersBeforePromptUpload() {
-        val raw = "收货手机 13812345678，身份证 110101199001011234，卡号 6222021234567890123"
+    fun redactsGroupedBankCardsPlus86PhonesLandlinesAndIdCards() {
+        val raw = "手机 +86 138 1234 5678 / 13912345678，固话 010-88886666，身份证 110101199001011234，银行卡 6222 0212 3456 7890 123"
         val masked = SafetyGuard.redactSensitiveText(raw)
-        assertFalse(masked.contains("13812345678"))
-        assertFalse(masked.contains("110101199001011234"))
-        assertFalse(masked.contains("6222021234567890123"))
+        assertFalse("Grouped +86 phone leaked: $masked", masked.contains("1234 5678"))
+        assertFalse("Contiguous phone leaked: $masked", masked.contains("13912345678"))
+        assertFalse("Landline leaked: $masked", masked.contains("88886666"))
+        assertFalse("ID card leaked: $masked", masked.contains("110101199001011234"))
+        assertFalse("Grouped 19-digit bank card leaked: $masked", masked.contains("0212 3456"))
         assertTrue(masked.contains("138****5678"))
+        assertTrue(SafetyGuard.containsSensitivePii("6222 0212 3456 7890 123"))
+        assertTrue(SafetyGuard.containsSensitivePii("+86 138 1234 5678"))
+        assertFalse(SafetyGuard.containsSensitivePii("普通商品价格 99 元"))
     }
 }

@@ -1,23 +1,25 @@
 package com.openhand.agent.core
 
 /**
- * Dual-stage fail-closed local safety guard.
+ * Dual-stage fail-closed local safety guard (v1.0.2).
  *
- * Stage 1 (inspectScreen): Runs BEFORE any screen text or screenshot leaves the device.
- *   - Fails closed on screenshot capture failure, full/partial FLAG_SECURE blackouts.
- *   - Scans full untruncated tree signals (no 60-node blind spot).
- *   - Protects Alipay, WeChat Pay/Wallet (+ full WeChat in strict mode), banks, and password managers.
- *   - Detects CAPTCHAs, custom 0-9 payment keypads, and opaque zero-text WebView/Canvas screens.
- *
- * Stage 2 (inspectAction): Runs on a FRESH pre-execution snapshot right BEFORE any gesture is dispatched,
- *   checking BOTH explicit elementId AND geometric coordinate hit-testing (x, y) to stop raw-coordinate bypasses.
+ * Improvements over v1.0.1:
+ * - Word-boundary matching for ASCII keywords (prevents "Hotpot" matching "otp").
+ * - Eliminates high-noise Chinese false positives ("待付款", "淘口令", calculator keypads).
+ * - Checks ALL fullTreeSensitiveSignals regardless of order (fixes non-strict shadowing bug).
+ * - Decouples whole-WeChat lock (protectWeChatCompletely) from strictSafetyMode while keeping
+ *   WeChat Pay / Wallet / Transfer / RedPacket ALWAYS blocked.
+ * - Stage-2 validates full-tree sensitive bounds beyond 60 nodes, rejects nonexistent elementIds,
+ *   and blocks blank-area raw coordinate clicks in strict mode.
+ * - Complete PII redaction covering +86/spaced mobile numbers, grouped 16–19 digit bank cards,
+ *   Chinese landlines, and 18-digit ID cards (reused for both prompts and screenshot masking).
  */
 object SafetyGuard {
 
     internal val CAPTCHA_KEYWORDS = listOf(
         "验证码", "图形验证码", "滑动验证", "滑块验证", "拼图验证", "安全验证", "人机验证",
         "拖动滑块", "按住滑块", "点选验证", "行为验证", "短信验证码", "动态码", "动态口令",
-        "校验码", "口令", "captcha", "recaptcha", "hcaptcha", "turnstile", "geetest",
+        "安全口令", "校验码", "captcha", "recaptcha", "hcaptcha", "turnstile", "geetest",
         "yidun", "tcaptcha", "baxia", "nc_wrapper", "aliyun_captcha",
         "otp", "2fa", "totp", "verify you are human", "i am not a robot",
         "slide to verify", "security verification"
@@ -26,15 +28,17 @@ object SafetyGuard {
     internal val PASSWORD_KEYWORDS = listOf(
         "输入密码", "登录密码", "支付密码", "交易密码", "取款密码", "手势密码",
         "锁屏密码", "pin码", "原密码", "新密码", "确认密码", "银行卡密码", "安全键盘",
-        "enter password", "payment password", "passcode", "unlock pin"
+        "支付口令", "enter password", "payment password", "passcode", "unlock pin"
     )
 
     internal val PAYMENT_AND_AUTH_KEYWORDS = listOf(
-        "确认支付", "立即支付", "去支付", "去付款", "立即付款", "确认付款", "付款",
-        "提交订单", "确认下单", "免密支付", "免密", "指纹支付", "面容支付", "刷脸支付",
-        "确认转账", "立即转账", "付款方式", "收银台", "指纹验证", "面容id", "人脸识别",
+        "确认支付", "立即支付", "去支付", "去付款", "立即付款", "确认付款",
+        "向商家付款", "扫码付款", "付款码", "微信转账", "微信红包", "发红包",
+        "提交订单", "确认下单", "一键购买", "免密支付", "免密", "指纹支付", "面容支付", "刷脸支付",
+        "确认转账", "立即转账", "银行卡转账", "付款方式", "收银台", "指纹验证", "面容id", "人脸识别",
         "实名认证", "生物识别",
-        "confirm payment", "pay now", "checkout", "confirm transfer", "biometric", "face id", "touch id"
+        "confirm payment", "pay now", "buy now", "one-click buy", "checkout",
+        "confirm transfer", "biometric", "face id", "touch id"
     )
 
     internal val DESTRUCTIVE_KEYWORDS = listOf(
@@ -42,6 +46,15 @@ object SafetyGuard {
         "注销账号", "永久注销", "彻底删除", "永久删除", "确认卸载",
         "factory reset", "erase all data", "delete account", "permanently delete"
     )
+
+    /** Precompiled whole-word regexes for ASCII keywords so e.g. 'Hotpot' never triggers 'otp'. */
+    private val ASCII_KEYWORD_REGEX: Map<String, Regex> =
+        (CAPTCHA_KEYWORDS + PASSWORD_KEYWORDS + PAYMENT_AND_AUTH_KEYWORDS + DESTRUCTIVE_KEYWORDS)
+            .filter { kw -> kw.all { it.code < 128 } }
+            .distinct()
+            .associateWith { kw ->
+                Regex("(?<![a-z0-9])${Regex.escape(kw)}(?![a-z0-9])", RegexOption.IGNORE_CASE)
+            }
 
     /** Always-protected financial, payment, lockscreen, and password manager apps. */
     private val ALWAYS_PROTECTED_PACKAGES = listOf(
@@ -55,17 +68,30 @@ object SafetyGuard {
         "com.bankcomm", // 交通银行
         "com.boc.bocsoft", // 中国银行
         "com.abchina", // 农业银行
+        "com.yitong.mbank.psbc", // 邮储银行
+        "cn.com.spdb.mobilebank.per", // 浦发银行
+        "com.cib.cibmb", // 兴业银行
+        "com.cebbank.mobile.cemb", // 光大银行
+        "com.cmbc.cn.mbank", // 民生银行
+        "com.cmbc.newmbank", // 民生银行新版
+        "com.cgbchina.xpt", // 广发银行
+        "com.ecitic.bank.mobile", // 中信银行
+        "com.hxb.mobile", // 华夏银行
         "com.pingan.paces.ccms", // 平安口袋银行
         "com.x8bit.bitwarden", // Bitwarden
         "com.onepassword.android", // 1Password
         "com.agilebits.onepassword", // 1Password legacy
         "com.kunzisoft.keepass", // KeePassDX
         "com.android.systemui.keyguard",
-        "com.android.settings.password",
         "com.google.android.gms.auth.cryptauth"
     )
 
-    /** WeChat payment / wallet / transfer activities are ALWAYS blocked regardless of strict mode. */
+    /** Utility apps whose 0-9 digit buttons are NOT payment/PIN security keypads. */
+    private val NON_SECURITY_KEYPAD_PACKAGE_HINTS = listOf(
+        "calculator", "dialer", "contacts", "telecom", "incallui", "deskclock", "clock", "alarm"
+    )
+
+    /** WeChat payment / wallet / transfer activities are ALWAYS blocked regardless of settings. */
     private val WECHAT_PAYMENT_ACTIVITY_HINTS = listOf(
         "wallet", "remittance", "mall", "luckymoney", "offline", "collect", "pay", "honey_pay", "pwd"
     )
@@ -75,24 +101,84 @@ object SafetyGuard {
         "keyguard", "biometric", "captcha", "verifycode", "smscode", "geetest", "tcaptcha"
     )
 
-    private val PHONE_REGEX = Regex("(?<!\\d)(1[3-9]\\d)(\\d{4})(\\d{4})(?!\\d)")
-    private val ID_CARD_REGEX = Regex("(?<!\\d)(\\d{4})\\d{10}([\\dXx]{4})(?!\\d)")
-    private val BANK_CARD_REGEX = Regex("(?<!\\d)(\\d{4})[\\s-]?\\d{8,11}[\\s-]?(\\d{4})(?!\\d)")
+    internal val SECURITY_KEYPAD_CUES = listOf(
+        "密码", "安全键盘", "安全输入", "支付", "pin", "pwd", "passcode", "secure", "verify", "验证", "锁屏"
+    )
+
+    // Order matters: bank card (16-19 digits, continuous or grouped) and 18-digit ID card run before shorter phone/landline patterns
+    private val ID_CARD_REGEX = Regex("(?<!\\d)(\\d{4})[\\s-]?\\d{2}[\\s-]?\\d{8}[\\s-]?([\\dXx]{4})(?!\\d)")
+    private val BANK_CARD_REGEX = Regex("(?<!\\d)(\\d{4})(?:[\\s-]?\\d{4}){2,3}(?:[\\s-]?\\d{0,3})([\\d]{4})(?!\\d)")
+    private val BANK_CARD_CONTIGUOUS_REGEX = Regex("(?<!\\d)(\\d{4})\\d{8,11}(\\d{4})(?!\\d)")
+    private val PHONE_REGEX = Regex("(?<!\\d)(?:\\+?86[\\s-]?)?(1[3-9]\\d)[\\s-]?(\\d{4})[\\s-]?(\\d{4})(?!\\d)")
+    private val LANDLINE_REGEX = Regex("(?<!\\d)(\\(?0\\d{2,3}\\)?[\\s-]?)(\\d{3,4})(\\d{4})(?!\\d)")
+
+    /** True if text matches a sensitive keyword using word boundaries for ASCII and exact substring for CJK. */
+    internal fun matchesKeyword(corpusLower: String, keyword: String): Boolean {
+        val regex = ASCII_KEYWORD_REGEX[keyword]
+        return if (regex != null) {
+            regex.containsMatchIn(corpusLower)
+        } else {
+            corpusLower.contains(keyword)
+        }
+    }
+
+    /** Classify a single node's probe text for full-tree scanning (shared logic with Stage-1/Stage-2). */
+    fun classifyNodeSignals(probeRaw: String): List<Pair<SafetyCategory, String>> {
+        val probe = probeRaw.lowercase()
+        if (probe.isBlank()) return emptyList()
+        val hits = mutableListOf<Pair<SafetyCategory, String>>()
+        CAPTCHA_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
+            hits.add(SafetyCategory.CAPTCHA_CHALLENGE to "captcha:$it")
+        }
+        PASSWORD_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
+            hits.add(SafetyCategory.PASSWORD_FIELD to "password:$it")
+        }
+        PAYMENT_AND_AUTH_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
+            hits.add(SafetyCategory.PAYMENT_OR_AUTH to "payment:$it")
+        }
+        DESTRUCTIVE_KEYWORDS.firstOrNull { matchesKeyword(probe, it) }?.let {
+            hits.add(SafetyCategory.DESTRUCTIVE_ACTION to "destructive:$it")
+        }
+        return hits
+    }
+
+    /** True if the package is an excluded non-financial utility app (calculator, dialer, clock). */
+    fun isNonSecurityKeypadPackage(packageName: String): Boolean {
+        val pkg = packageName.lowercase()
+        return NON_SECURITY_KEYPAD_PACKAGE_HINTS.any { pkg.contains(it) }
+    }
+
+    /** True if text contains mobile numbers, landlines, ID cards, or bank card numbers (used for image masking). */
+    fun containsSensitivePii(input: String): Boolean {
+        if (input.length < 10) return false
+        return ID_CARD_REGEX.containsMatchIn(input) ||
+            BANK_CARD_REGEX.containsMatchIn(input) ||
+            BANK_CARD_CONTIGUOUS_REGEX.containsMatchIn(input) ||
+            PHONE_REGEX.containsMatchIn(input) ||
+            LANDLINE_REGEX.containsMatchIn(input)
+    }
 
     /**
-     * Redact sensitive PII (mobile numbers, ID cards, bank card numbers) before sending text prompts to cloud LLMs.
+     * Redact sensitive PII (mobile numbers including +86/spaced, Chinese landlines,
+     * 18-digit ID cards, and continuous or space/hyphen-grouped 16–19 digit bank cards).
      */
     fun redactSensitiveText(input: String): String {
-        var out = PHONE_REGEX.replace(input, "$1****$3")
-        out = ID_CARD_REGEX.replace(out, "$1**********$2")
+        var out = ID_CARD_REGEX.replace(input, "$1**********$2")
         out = BANK_CARD_REGEX.replace(out, "$1********$2")
+        out = BANK_CARD_CONTIGUOUS_REGEX.replace(out, "$1********$2")
+        out = PHONE_REGEX.replace(out, "$1****$3")
+        out = LANDLINE_REGEX.replace(out, "$1****$3")
         return out
     }
 
     /**
      * Stage 1: Inspect the captured screen BEFORE sending anything to the LLM.
      */
-    fun inspectScreen(snapshot: ScreenSnapshot, strictMode: Boolean = true): SafetyVerdict {
+    fun inspectScreen(
+        snapshot: ScreenSnapshot,
+        strictMode: Boolean = true,
+        protectWeChatCompletely: Boolean = false
+    ): SafetyVerdict {
         // 1. Fail-closed on screenshot capture failure (many OEMs fail takeScreenshot on FLAG_SECURE windows)
         if (snapshot.screenshotCaptureFailed) {
             return SafetyVerdict(
@@ -114,20 +200,32 @@ object SafetyGuard {
             )
         }
 
-        // 3. Untruncated full accessibility tree signals (eliminates 60-node truncation blind spot)
+        // 3. Untruncated full accessibility tree signals (checks EVERY signal regardless of list order!)
         if (snapshot.fullTreeSensitiveSignals.isNotEmpty()) {
-            val first = snapshot.fullTreeSensitiveSignals.first()
-            val cat = when {
-                first.startsWith("password:") -> SafetyCategory.PASSWORD_FIELD
-                first.startsWith("captcha:") -> SafetyCategory.CAPTCHA_CHALLENGE
-                first.startsWith("payment:") -> SafetyCategory.PAYMENT_OR_AUTH
-                else -> SafetyCategory.DESTRUCTIVE_ACTION
+            var destructiveSignal: String? = null
+            for (sig in snapshot.fullTreeSensitiveSignals) {
+                val cat = when {
+                    sig.startsWith("password:") -> SafetyCategory.PASSWORD_FIELD
+                    sig.startsWith("captcha:") -> SafetyCategory.CAPTCHA_CHALLENGE
+                    sig.startsWith("payment:") -> SafetyCategory.PAYMENT_OR_AUTH
+                    else -> SafetyCategory.DESTRUCTIVE_ACTION
+                }
+                if (cat != SafetyCategory.DESTRUCTIVE_ACTION) {
+                    return SafetyVerdict(
+                        blocked = true,
+                        category = cat,
+                        reason = "全屏深层控件扫描发现敏感元素（$sig），已拦截暂停交由你本人处理。",
+                        matchedSignals = snapshot.fullTreeSensitiveSignals
+                    )
+                } else if (destructiveSignal == null) {
+                    destructiveSignal = sig
+                }
             }
-            if (cat != SafetyCategory.DESTRUCTIVE_ACTION || strictMode) {
+            if (strictMode && destructiveSignal != null) {
                 return SafetyVerdict(
                     blocked = true,
-                    category = cat,
-                    reason = "全屏深层控件扫描发现敏感元素（$first），已拦截暂停交由你本人处理。",
+                    category = SafetyCategory.DESTRUCTIVE_ACTION,
+                    reason = "全屏深层控件扫描发现高风险操作（$destructiveSignal），已暂停等待你人工确认。",
                     matchedSignals = snapshot.fullTreeSensitiveSignals
                 )
             }
@@ -144,7 +242,7 @@ object SafetyGuard {
             )
         }
 
-        // 5. Protected financial / password manager packages + WeChat protection
+        // 5. Protected financial / password manager packages + granular WeChat protection
         val pkgLower = snapshot.packageName.lowercase()
         val actLower = snapshot.activityName.lowercase()
 
@@ -168,12 +266,12 @@ object SafetyGuard {
                     matchedSignals = listOf("wechat_pay:$wxPayHit")
                 )
             }
-            if (strictMode) {
+            if (protectWeChatCompletely) {
                 return SafetyVerdict(
                     blocked = true,
                     category = SafetyCategory.PROTECTED_PACKAGE,
-                    reason = "严格安全模式下默认保护微信（com.tencent.mm）不被自动操控，请手动操作或关闭严格模式后再试。",
-                    matchedSignals = listOf("com.tencent.mm:strict")
+                    reason = "你已开启「整包保护微信」选项，当前微信页面已暂停交由你手动操作。",
+                    matchedSignals = listOf("com.tencent.mm:full_lock")
                 )
             }
         }
@@ -196,8 +294,10 @@ object SafetyGuard {
             )
         }
 
-        // 7. Custom drawn 0-9 numeric payment / PIN keypad heuristic
-        if (hasCustomNumericKeypad(snapshot.elements)) {
+        // 7. Custom drawn 0-9 numeric payment / PIN keypad heuristic (excludes system calculator/dialer; covers 400-node scan)
+        if (!isNonSecurityKeypadPackage(snapshot.packageName) &&
+            (snapshot.fullTreeHasCustomKeypad || hasCustomNumericKeypad(snapshot.elements))
+        ) {
             return SafetyVerdict(
                 blocked = true,
                 category = SafetyCategory.PASSWORD_FIELD,
@@ -217,7 +317,7 @@ object SafetyGuard {
         }.lowercase()
 
         // 8. CAPTCHA / anti-bot verification
-        val captchaHits = CAPTCHA_KEYWORDS.filter { combinedText.contains(it) }
+        val captchaHits = CAPTCHA_KEYWORDS.filter { matchesKeyword(combinedText, it) }
         if (captchaHits.isNotEmpty()) {
             return SafetyVerdict(
                 blocked = true,
@@ -228,7 +328,7 @@ object SafetyGuard {
         }
 
         // 9. Password wording
-        val passwordHits = PASSWORD_KEYWORDS.filter { combinedText.contains(it) }
+        val passwordHits = PASSWORD_KEYWORDS.filter { matchesKeyword(combinedText, it) }
         if (passwordHits.isNotEmpty()) {
             return SafetyVerdict(
                 blocked = true,
@@ -239,7 +339,7 @@ object SafetyGuard {
         }
 
         // 10. Payment / biometric / transfer confirmation
-        val paymentHits = PAYMENT_AND_AUTH_KEYWORDS.filter { combinedText.contains(it) }
+        val paymentHits = PAYMENT_AND_AUTH_KEYWORDS.filter { matchesKeyword(combinedText, it) }
         if (paymentHits.isNotEmpty()) {
             return SafetyVerdict(
                 blocked = true,
@@ -249,9 +349,9 @@ object SafetyGuard {
             )
         }
 
-        // 11. Destructive system or account action (strict mode)
+        // 11. Strict mode additional protections
         if (strictMode) {
-            val destructiveHits = DESTRUCTIVE_KEYWORDS.filter { combinedText.contains(it) }
+            val destructiveHits = DESTRUCTIVE_KEYWORDS.filter { matchesKeyword(combinedText, it) }
             if (destructiveHits.isNotEmpty()) {
                 return SafetyVerdict(
                     blocked = true,
@@ -271,6 +371,16 @@ object SafetyGuard {
                     matchedSignals = listOf("OPAQUE_WEBVIEW_ZERO_TEXT")
                 )
             }
+
+            // 13. Tree scan hit node/depth cap -> fail-closed when strict mode cannot verify remaining subtree
+            if (snapshot.treeScanTruncated) {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.TREE_TRUNCATED,
+                    reason = "当前页面控件层级或节点数超出 400 节点安全扫描上限，无法确认未扫描区域是否含敏感元素，已按严格模式暂停。",
+                    matchedSignals = listOf("TREE_SCAN_TRUNCATED")
+                )
+            }
         }
 
         return SafetyVerdict.SAFE
@@ -278,33 +388,89 @@ object SafetyGuard {
 
     /**
      * Stage 2: Secondary validation on a FRESH snapshot right BEFORE dispatching any gesture.
-     * Checks BOTH target elementId AND geometric coordinate hit-testing (x, y) to prevent
-     * raw-coordinate bypass attacks.
+     * - Validates explicit elementId (rejects nonexistent IDs fail-closed).
+     * - Performs geometric hit-testing against BOTH prompt elements AND full-tree 400-node sensitive bounds.
+     * - In strict mode, blocks raw-coordinate clicks targeting blank/unmapped canvas areas.
      */
-    fun inspectAction(action: AgentAction, snapshot: ScreenSnapshot): SafetyVerdict {
+    fun inspectAction(
+        action: AgentAction,
+        snapshot: ScreenSnapshot,
+        strictMode: Boolean = true
+    ): SafetyVerdict {
         val candidates = LinkedHashSet<UiElement>()
+        var rawCoordX: Int? = null
+        var rawCoordY: Int? = null
+        val requestedId: Int?
 
         when (action) {
             is AgentAction.Click -> {
-                snapshot.findElement(action.elementId)?.let { candidates.add(it) }
-                if (action.x != null && action.y != null) {
-                    candidates.addAll(snapshot.elementsAt(action.x, action.y, marginPx = 24))
-                }
+                requestedId = action.elementId
+                rawCoordX = action.x
+                rawCoordY = action.y
             }
 
             is AgentAction.LongPress -> {
-                snapshot.findElement(action.elementId)?.let { candidates.add(it) }
-                if (action.x != null && action.y != null) {
-                    candidates.addAll(snapshot.elementsAt(action.x, action.y, marginPx = 24))
-                }
+                requestedId = action.elementId
+                rawCoordX = action.x
+                rawCoordY = action.y
             }
 
             is AgentAction.InputText -> {
-                snapshot.findElement(action.elementId)?.let { candidates.add(it) }
-                    ?: snapshot.elements.firstOrNull { it.editable }?.let { candidates.add(it) }
+                requestedId = action.elementId
+                if (requestedId != null) {
+                    val found = snapshot.findElement(requestedId)
+                        ?: return SafetyVerdict(
+                            blocked = true,
+                            category = SafetyCategory.UNKNOWN_TARGET,
+                            reason = "模型请求输入的控件编号 [#$requestedId] 不存在于当前屏幕，按默认安全策略拦截暂停。",
+                            matchedSignals = listOf("unknown_element_id:$requestedId")
+                        )
+                    candidates.add(found)
+                } else {
+                    snapshot.elements.firstOrNull { it.editable }?.let { candidates.add(it) }
+                }
             }
 
-            else -> Unit
+            else -> return SafetyVerdict.SAFE
+        }
+
+        if (action is AgentAction.Click || action is AgentAction.LongPress) {
+            if (requestedId != null) {
+                val found = snapshot.findElement(requestedId)
+                    ?: return SafetyVerdict(
+                        blocked = true,
+                        category = SafetyCategory.UNKNOWN_TARGET,
+                        reason = "模型请求的控件编号 [#$requestedId] 不存在于当前屏幕，按默认安全策略拦截暂停。",
+                        matchedSignals = listOf("unknown_element_id:$requestedId")
+                    )
+                candidates.add(found)
+            }
+
+            if (rawCoordX != null && rawCoordY != null) {
+                // Check full-tree 400-node sensitive bounding boxes first (defeats >60-node coordinate bypass!)
+                val deepHits = snapshot.sensitiveRegionsAt(rawCoordX, rawCoordY, marginPx = 24)
+                val blockingDeep = deepHits.firstOrNull { it.category != SafetyCategory.DESTRUCTIVE_ACTION }
+                    ?: deepHits.firstOrNull()
+                if (blockingDeep != null) {
+                    return SafetyVerdict(
+                        blocked = true,
+                        category = blockingDeep.category,
+                        reason = "坐标 ($rawCoordX,$rawCoordY) 命中全树扫描敏感区域「${blockingDeep.label}」，已拦截暂停。",
+                        matchedSignals = listOf("deep_coord_hit:${blockingDeep.label}")
+                    )
+                }
+                candidates.addAll(snapshot.elementsAt(rawCoordX, rawCoordY, marginPx = 24))
+            }
+
+            // Fail-closed in strict mode when a raw coordinate click lands on an unmapped/blank region (e.g. WebView canvas button)
+            if (requestedId == null && candidates.isEmpty() && strictMode) {
+                return SafetyVerdict(
+                    blocked = true,
+                    category = SafetyCategory.UNKNOWN_TARGET,
+                    reason = "严格模式下拦截了对无控件信息空白/自绘区域的裸坐标点击 ($rawCoordX,$rawCoordY)，请手动确认操作。",
+                    matchedSignals = listOf("unmapped_raw_coord:$rawCoordX,$rawCoordY")
+                )
+            }
         }
 
         for (target in candidates) {
@@ -318,7 +484,7 @@ object SafetyGuard {
             }
 
             val labelLower = "${target.text} ${target.contentDesc} ${target.resourceId} ${target.className}".lowercase()
-            val payHit = PAYMENT_AND_AUTH_KEYWORDS.firstOrNull { labelLower.contains(it) }
+            val payHit = PAYMENT_AND_AUTH_KEYWORDS.firstOrNull { matchesKeyword(labelLower, it) }
             if (payHit != null) {
                 return SafetyVerdict(
                     blocked = true,
@@ -328,7 +494,7 @@ object SafetyGuard {
                 )
             }
 
-            val captchaHit = CAPTCHA_KEYWORDS.firstOrNull { labelLower.contains(it) }
+            val captchaHit = CAPTCHA_KEYWORDS.firstOrNull { matchesKeyword(labelLower, it) }
             if (captchaHit != null) {
                 return SafetyVerdict(
                     blocked = true,
@@ -338,7 +504,7 @@ object SafetyGuard {
                 )
             }
 
-            val destHit = DESTRUCTIVE_KEYWORDS.firstOrNull { labelLower.contains(it) }
+            val destHit = DESTRUCTIVE_KEYWORDS.firstOrNull { matchesKeyword(labelLower, it) }
             if (destHit != null) {
                 return SafetyVerdict(
                     blocked = true,
@@ -357,11 +523,10 @@ object SafetyGuard {
             .filter { it.clickable && it.text.trim().length == 1 && it.text.trim()[0] in '0'..'9' }
             .map { it.text.trim()[0] }
             .toSet()
-        // If >= 8 of the 10 digits (0-9) appear as clickable cells on screen, check for security/keypad/delete context
+        // Require >= 8 of 0-9 clickable cells AND genuine security/password keypad context (not plain "删除")
         if (digitCells.size >= 8) {
             val allText = elements.joinToString(" ") { "${it.text} ${it.contentDesc} ${it.resourceId}" }.lowercase()
-            val keyboardCues = listOf("密码", "安全", "键盘", "支付", "pin", "pwd", "pass", "keyboard", "verify", "验证", "删除")
-            if (keyboardCues.any { allText.contains(it) }) {
+            if (SECURITY_KEYPAD_CUES.any { matchesKeyword(allText, it) }) {
                 return true
             }
         }

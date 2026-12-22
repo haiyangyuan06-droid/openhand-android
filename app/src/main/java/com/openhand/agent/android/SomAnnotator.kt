@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.Base64
+import com.openhand.agent.core.Bounds
+import com.openhand.agent.core.SafetyGuard
 import com.openhand.agent.core.UiElement
 import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
@@ -17,8 +19,9 @@ data class BlackoutCheck(
 
 /**
  * Draws Set-of-Mark (SoM) numbered bounding boxes onto a downscaled screenshot,
- * masks the top notification/status bar to avoid capturing incoming SMS OTP popups,
- * and detects both full and regional FLAG_SECURE black screens (e.g., bottom-half secure keypads).
+ * masks the top 15% notification banner zone (covering tall Android 12–15 Heads-up SMS OTP popups),
+ * redacts image pixels over any UI element containing sensitive PII (phone/ID/bank card/landline),
+ * and detects both full and regional FLAG_SECURE black screens.
  */
 object SomAnnotator {
 
@@ -81,17 +84,18 @@ object SomAnnotator {
         val darkRatio = nearBlack.toFloat() / total.toFloat()
         val mean = sumLum / total
         val variance = (sumSqLum / total) - (mean * mean)
-        // Uniform FLAG_SECURE blackout has almost all pixels near 0 AND near-zero variance
         return darkRatio >= darkRatioThreshold && variance < 12.0
     }
 
     /**
-     * Downscale screenshot to maxWidth (720px), mask the top 8% notification banner area
-     * (prevents leaking incoming SMS OTP toasts), draw SoM numeric tags, and JPEG-compress.
+     * Downscale screenshot to maxWidth (720px), mask the top 15% notification banner area,
+     * paint opaque redaction rectangles over sensitive PII nodes (including full-tree PII bounds),
+     * draw SoM numeric tags, and JPEG-compress.
      */
     fun annotateAndCompress(
         source: Bitmap,
         elements: List<UiElement>,
+        extraPiiBounds: List<Bounds> = emptyList(),
         maxWidth: Int = 720,
         jpegQuality: Int = 65
     ): String {
@@ -115,18 +119,49 @@ object SomAnnotator {
 
         val canvas = Canvas(canvasBitmap)
 
-        // Mask top 8% status/notification banner strip so incoming SMS OTP notifications are never uploaded
-        val maskHeight = (targetH * 0.085f).coerceAtLeast(48f)
         val maskPaint = Paint().apply {
             style = Paint.Style.FILL
             color = Color.rgb(22, 22, 24)
         }
         val maskTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 220, 220, 220)
+            color = Color.argb(190, 225, 225, 225)
             textSize = 16f
         }
+
+        // 1. Mask top 15% (min 132px at 720p scale) to cover Android 12–15 tall Heads-up SMS OTP banners
+        val maskHeight = (targetH * 0.15f).coerceAtLeast(132f).coerceAtMost(targetH * 0.25f)
         canvas.drawRect(0f, 0f, targetW.toFloat(), maskHeight, maskPaint)
-        canvas.drawText("[通知栏隐私遮罩 · 防短信验证码泄露]", 16f, maskHeight * 0.65f, maskTextPaint)
+        canvas.drawText("[顶部通知栏隐私遮罩 15% · 防短信验证码横幅泄露]", 16f, maskHeight * 0.55f, maskTextPaint)
+
+        // 2. Image-level PII pixel redaction over every element / full-tree node containing phone/ID/bank card
+        val piiBoxes = mutableListOf<Bounds>()
+        elements.forEach { el ->
+            if (el.isPassword ||
+                SafetyGuard.containsSensitivePii(el.text) ||
+                SafetyGuard.containsSensitivePii(el.contentDesc)
+            ) {
+                piiBoxes.add(el.bounds)
+            }
+        }
+        piiBoxes.addAll(extraPiiBounds)
+
+        val piiPaint = Paint().apply {
+            style = Paint.Style.FILL
+            color = Color.rgb(28, 28, 32)
+        }
+        piiBoxes.forEach { b ->
+            if (!b.isValid) return@forEach
+            val l = (b.left * scale - 4f).coerceAtLeast(0f)
+            val t = (b.top * scale - 4f).coerceAtLeast(maskHeight)
+            val r = (b.right * scale + 4f).coerceAtMost(targetW.toFloat())
+            val bt = (b.bottom * scale + 4f).coerceAtMost(targetH.toFloat())
+            if (r > l && bt > t) {
+                canvas.drawRect(l, t, r, bt, piiPaint)
+                if (bt - t >= 20f && r - l >= 60f) {
+                    canvas.drawText("[隐私打码]", l + 6f, t + (bt - t) * 0.65f, maskTextPaint)
+                }
+            }
+        }
 
         val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE

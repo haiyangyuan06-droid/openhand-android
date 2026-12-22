@@ -62,7 +62,7 @@ object PromptBuilder {
         stuckHint: String?,
         includeVision: Boolean
     ): String = buildString {
-        appendLine("【任务目标】$goal")
+        appendLine("【任务目标】${SafetyGuard.redactSensitiveText(goal)}")
         appendLine("【进度】第 $stepIndex / $maxSteps 步")
         appendLine("【当前应用】${snapshot.packageName}${if (snapshot.activityName.isNotBlank()) " (${snapshot.activityName})" else ""}")
         appendLine("【屏幕尺寸】${snapshot.width}x${snapshot.height} | 视觉截图：${if (includeVision) "已附带 SoM 编号截图" else "本次为省流纯文本模式"}")
@@ -70,12 +70,14 @@ object PromptBuilder {
         if (history.isNotEmpty()) {
             appendLine("\n【最近操作记录】")
             history.takeLast(5).forEach { rec ->
-                appendLine("- 第${rec.stepIndex}步：${rec.actionSummary} -> ${rec.outcome}")
+                val safeSummary = SafetyGuard.redactSensitiveText(rec.actionSummary)
+                val safeOutcome = SafetyGuard.redactSensitiveText(rec.outcome)
+                appendLine("- 第${rec.stepIndex}步：$safeSummary -> $safeOutcome")
             }
         }
 
         if (!stuckHint.isNullOrBlank()) {
-            appendLine("\n【纠偏提示】$stuckHint")
+            appendLine("\n【纠偏提示】${SafetyGuard.redactSensitiveText(stuckHint)}")
         }
 
         appendLine("\n【当前可交互控件列表（最多展示 55 个）】")

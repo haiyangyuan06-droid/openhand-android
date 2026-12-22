@@ -222,7 +222,15 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:checked="true"
-                android:text="严格安全围栏（额外拦截卸载/格式化/注销账号）"
+                android:text="严格安全围栏（额外拦截卸载/格式化/注销、空白裸坐标、超限控件树）"
+                android:textSize="13sp" />
+
+            <CheckBox
+                android:id="@+id/cb_protect_wechat"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="false"
+                android:text="整包保护微信（关闭时允许普通聊天，但微信支付/转账/红包仍始终强制拦截）"
                 android:textSize="13sp" />
 
             <CheckBox

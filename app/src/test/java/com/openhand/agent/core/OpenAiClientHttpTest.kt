@@ -136,4 +136,16 @@ class OpenAiClientHttpTest {
         }
         assertTrue(caught != null && caught.message!!.contains("HTTPS"))
     }
+
+    @Test
+    fun refusesPlaintextLanHttpToMatchNetworkSecurityConfig() = runBlocking {
+        val client = OpenAiCompatibleClient("http://192.168.1.100:11434/v1", "", "qwen2.5vl:7b")
+        var caught: IOException? = null
+        try {
+            client.decideNextAction("SYS", "PROMPT", null)
+        } catch (e: IOException) {
+            caught = e
+        }
+        assertTrue("LAN plaintext HTTP must match network_security_config.xml", caught != null && caught.message!!.contains("HTTPS"))
+    }
 }

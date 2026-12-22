@@ -84,23 +84,24 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
           SHA=$(sha256sum "${APK_NAME}" | awk '{print $1}')
           printf '%s\n' \
-            "OpenHand ${TAG} 正式混淆签名 Release 安装包（支持 Android 11–15，非 debug 包）。" \
+            "OpenHand ${TAG} 正式混淆签名 Release 安装包（支持 Android 11–15，非 debug 包，R8 压缩与核心包混淆，APK v3 签名）。" \
             "" \
-            "### 本版本重点加固（响应 Muse / ChatGPT / Gemini 三方审计）" \
-            "- 修复 Stage-2 纯坐标点击绕过（补齐坐标几何反查 + 24px 安全边距）" \
-            "- 修复执行前 TOCTOU 竞态（下发手势前重新抓取实时窗口核对前台与敏感弹窗）" \
-            "- 截屏失败/超时默认按不安全暂停（Fail-Closed），补全半屏防截屏与顶部通知栏短信验证码遮罩" \
-            "- 解除 60 节点安全扫描截断（全树 400 节点独立扫描）" \
-            "- 补齐支付宝、微信支付/钱包、PayPal、Bitwarden/1Password、自定义 0–9 密码键盘与不透明 WebView 风险暂停" \
-            "- API Key 改用 Android Keystore EncryptedSharedPreferences 加密存储，强制 HTTPS 传输" \
-            "- 启用 R8 代码压缩混淆并产出非 debuggable 签名 Release APK" \
+            "### 本版本重点修复（响应五方二轮审计）" \
+            "- 修复执行前布局偏移仍点击旧坐标的 P0 漏洞：新增目标控件身份重绑定（位移后自动更新坐标，控件消失或无法唯一确认时按 LAYOUT_SHIFTED 暂停）" \
+            "- 修复离线演示手势失败仍误报 COMPLETED 的 P0 缺陷" \
+            "- 全面修复误拦与漏拦：英文词边界正则（不再把 Hotpot 当成 otp）、去掉单字泛词（不再误拦淘宝待付款/淘口令与计算器数字盘），同时补齐 Buy Now / 一键购买 / 微信转账与红包 / 邮储等主流银行" \
+            "- 微信保护分级：新增「整包保护微信」独立开关，关闭时允许普通聊天，微信支付/钱包/转账/红包仍始终强制拦截" \
+            "- 400 节点全树扫描同步覆盖 Stage-2 敏感坐标区域与 0–9 安全键盘，严格模式拦截不存在的 elementId、空白区裸坐标点击与超限截断控件树" \
+            "- 统一脱敏覆盖目标/历史/控件文字（支持 +86/空格手机号、分组 16–19 位银行卡、固话、身份证），并在截图中对敏感控件像素打码 + 顶部通知栏遮罩提升至 15%" \
+            "- 修复 Keystore 写入失败静默丢 Key 问题；统一明文 HTTP 策略（仅放行本机回环）；固定仓库 Release 签名密钥以支持后续版本直接覆盖升级" \
             "" \
             "- 安装包：\`${APK_NAME}\`" \
             "- SHA-256：\`${SHA}\`" \
             "- 签名模式：\`${SIGNING_MODE}\`" \
+            "- 升级提示：若手机装有旧版 v1.0.0 或 v1.0.1（旧版使用调试/临时密钥），首次升到 ${TAG} 需先卸载旧版；此后使用固定 \`owner-keystore\` 的新版本可直接覆盖升级。" \
             "- 详细安装与权限撤销说明请看 \`docs/USER_MANUAL.md\`。" \
             > release_notes.md
           gh release delete "${TAG}" --yes 2>/dev/null || true
           gh release create "${TAG}" "${APK_NAME}" \
-            --title "OpenHand ${TAG} — 安全加固与正式 Release 版" \
+            --title "OpenHand ${TAG} — 布局重绑定、精准防误拦与固定签名 Release 版" \
             --notes-file release_notes.md

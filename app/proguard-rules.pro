@@ -1,8 +1,17 @@
-# Keep OpenHand core data models & Android entry points
--keep class com.openhand.agent.core.** { *; }
+# Keep Android manifest entry points only; allow R8 to shrink and obfuscate core engine classes
 -keep class com.openhand.agent.android.MainActivity { *; }
 -keep class com.openhand.agent.android.OpenHandAccessibilityService { *; }
 -keep class com.openhand.agent.android.FloatingHudService { *; }
+
+# Keep enum valueOf/values used by persisted config & JSON action parsing
+-keepclassmembers enum com.openhand.agent.core.VisionMode {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers enum com.openhand.agent.core.SafetyCategory {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 
 # OkHttp & Okio
 -dontwarn okhttp3.**
