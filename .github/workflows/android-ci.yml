@@ -48,10 +48,14 @@ jobs:
           APK_NAME="openhand-${TAG}-debug.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
           SHA=$(sha256sum "${APK_NAME}" | awk '{print $1}')
+          printf '%s\n' \
+            "自动通过全部 48 项测试并由 GitHub Actions 编译签名的安卓安装包（支持 Android 11–15）。" \
+            "" \
+            "- APK 文件：\`${APK_NAME}\`" \
+            "- SHA-256：\`${SHA}\`" \
+            "- 详细安装与权限开启步骤请看仓库内 \`docs/USER_MANUAL.md\`。" \
+            > release_notes.md
+          gh release delete "${TAG}" --yes 2>/dev/null || true
           gh release create "${TAG}" "${APK_NAME}" \
             --title "OpenHand ${TAG} — 安卓免 Root 视觉大模型操控助手" \
-            --notes "自动通过全部 48 项测试并由 GitHub Actions 编译签名的安卓安装包（支持 Android 11–15）。
-
-- APK 文件：\`${APK_NAME}\`
-- SHA-256：\`${SHA}\`
-- 详细安装与权限开启步骤请看仓库内 [小白使用说明书](./docs/USER_MANUAL.md)。"
+            --notes-file release_notes.md
