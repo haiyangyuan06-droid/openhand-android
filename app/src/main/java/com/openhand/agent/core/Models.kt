@@ -1,0 +1,197 @@
+package com.openhand.agent.core
+
+/** Screen bounding box in physical pixels. */
+data class Bounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val centerX: Int get() = left + width / 2
+    val centerY: Int get() = top + height / 2
+    val isValid: Boolean get() = width > 0 && height > 0
+}
+
+/** Interactive or informative node extracted from Android AccessibilityNodeInfo. */
+data class UiElement(
+    val id: Int,
+    val text: String = "",
+    val contentDesc: String = "",
+    val resourceId: String = "",
+    val className: String = "",
+    val bounds: Bounds,
+    val clickable: Boolean = false,
+    val editable: Boolean = false,
+    val scrollable: Boolean = false,
+    val isPassword: Boolean = false,
+    val checked: Boolean = false
+) {
+    val label: String
+        get() = when {
+            text.isNotBlank() -> text.trim()
+            contentDesc.isNotBlank() -> contentDesc.trim()
+            resourceId.isNotBlank() -> resourceId.substringAfterLast('/')
+            else -> className.substringAfterLast('.')
+        }
+
+    fun shortType(): String = when {
+        isPassword -> "密码框"
+        editable -> "输入框"
+        scrollable -> "滚动列表"
+        clickable -> "可点元素"
+        else -> "文本"
+    }
+}
+
+/** Complete snapshot of the active phone screen at one step. */
+data class ScreenSnapshot(
+    val packageName: String,
+    val activityName: String = "",
+    val width: Int,
+    val height: Int,
+    val elements: List<UiElement>,
+    val screenshotBase64: String? = null,
+    val isBlackScreen: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis()
+) {
+    fun findElement(id: Int?): UiElement? = if (id == null) null else elements.firstOrNull { it.id == id }
+}
+
+enum class ScrollDirection { UP, DOWN, LEFT, RIGHT }
+
+enum class SafetyCategory {
+    NONE,
+    PASSWORD_FIELD,
+    CAPTCHA_CHALLENGE,
+    PAYMENT_OR_AUTH,
+    SECURE_BLACK_SCREEN,
+    DESTRUCTIVE_ACTION,
+    PROTECTED_PACKAGE
+}
+
+/** Result of local safety inspection before LLM upload or gesture execution. */
+data class SafetyVerdict(
+    val blocked: Boolean,
+    val category: SafetyCategory = SafetyCategory.NONE,
+    val reason: String = "",
+    val matchedSignals: List<String> = emptyList()
+) {
+    companion object {
+        val SAFE = SafetyVerdict(blocked = false)
+    }
+}
+
+/** Standardized action emitted by the vision/text LLM and executed on-device. */
+sealed class AgentAction {
+    abstract val reason: String
+
+    data class Click(
+        val elementId: Int? = null,
+        val x: Int? = null,
+        val y: Int? = null,
+        override val reason: String = ""
+    ) : AgentAction()
+
+    data class LongPress(
+        val elementId: Int? = null,
+        val x: Int? = null,
+        val y: Int? = null,
+        override val reason: String = ""
+    ) : AgentAction()
+
+    data class InputText(
+        val elementId: Int? = null,
+        val text: String,
+        val submit: Boolean = false,
+        override val reason: String = ""
+    ) : AgentAction()
+
+    data class Scroll(
+        val direction: ScrollDirection,
+        override val reason: String = ""
+    ) : AgentAction()
+
+    data class Back(override val reason: String = "") : AgentAction()
+
+    data class Home(override val reason: String = "") : AgentAction()
+
+    data class OpenApp(
+        val appName: String = "",
+        val packageName: String = "",
+        override val reason: String = ""
+    ) : AgentAction()
+
+    data class Wait(
+        val durationMs: Long = 1500L,
+        override val reason: String = ""
+    ) : AgentAction()
+
+    data class AskUser(
+        override val reason: String,
+        val category: SafetyCategory = SafetyCategory.NONE
+    ) : AgentAction()
+
+    data class Done(
+        val summary: String,
+        override val reason: String = summary
+    ) : AgentAction()
+}
+
+enum class VisionMode {
+    /** Send text UI tree when clear; escalate to SoM annotated screenshot when sparse or stuck. */
+    SMART,
+    /** Always attach compressed SoM annotated screenshot (higher accuracy, more tokens). */
+    ALWAYS,
+    /** Never upload screenshots; pure Accessibility UI tree only (lowest cost & highest privacy). */
+    TEXT_ONLY
+}
+
+/** Runtime configuration saved on device. */
+data class AgentConfig(
+    val baseUrl: String = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    val apiKey: String = "",
+    val model: String = "qwen-vl-plus",
+    val visionMode: VisionMode = VisionMode.SMART,
+    val maxSteps: Int = 15,
+    val stepDelayMs: Long = 1100L,
+    val humanizeGestures: Boolean = true,
+    val strictSafetyMode: Boolean = true,
+    val offlineDemoMode: Boolean = false
+)
+
+enum class AgentRunStatus {
+    IDLE,
+    RUNNING,
+    PAUSED_FOR_USER,
+    COMPLETED,
+    STOPPED,
+    ERROR
+}
+
+data class StepRecord(
+    val stepIndex: Int,
+    val screenHash: String,
+    val actionSummary: String,
+    val outcome: String,
+    val usedVision: Boolean,
+    val durationMs: Long,
+    val blockedBySafety: Boolean = false
+)
+
+data class AgentUiState(
+    val status: AgentRunStatus = AgentRunStatus.IDLE,
+    val goal: String = "",
+    val currentStep: Int = 0,
+    val maxSteps: Int = 15,
+    val statusMessage: String = "就绪，等待任务指令",
+    val pauseReason: String? = null,
+    val pauseCategory: SafetyCategory = SafetyCategory.NONE,
+    val history: List<StepRecord> = emptyList()
+)
+
+data class ExecutionResult(
+    val success: Boolean,
+    val message: String
+)

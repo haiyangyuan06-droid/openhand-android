@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_paper">#F5F2EB</color>
+    <color name="bg_subtle">#EDE8DE</color>
+    <color name="ink_primary">#1A1815</color>
+    <color name="ink_muted">#6B665C</color>
+    <color name="accent_primary">#1F5E4B</color>
+    <color name="accent_danger">#C2411F</color>
+    <color name="status_ok">#1F5E4B</color>
+    <color name="status_warn">#B45309</color>
+</resources>

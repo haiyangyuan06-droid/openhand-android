@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenHand</string>
+    <string name="accessibility_service_label">OpenHand 视觉大模型操控服务</string>
+    <string name="accessibility_service_desc">用于读取界面控件、截屏标注并执行用户下达的自动化操作。遇到密码框、验证码、支付确认或防截屏页面会自动暂停并交还人工接管。</string>
+</resources>
