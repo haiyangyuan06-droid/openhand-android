@@ -141,8 +141,20 @@ def permission_diagnostics(label):
         "\n".join(line for line in adb("logcat","-d","-t","1500",timeout=20,check=False).splitlines()
                   if any(word in line.lower() for word in ("openhand","accessibility","securityexception","permission denial")))
     ]
-    (OUT/(label+".txt")).write_text("\n".join(lines),encoding="utf-8")
+    evidence="\n".join(lines)
+    (OUT/(label+".txt")).write_text(evidence,encoding="utf-8")
     print(label + ": " + lines[0] + "; " + lines[1],flush=True)
+    return evidence
+
+def system_accessibility_bound(evidence):
+    full_component=PKG+"/com.openhand.agent.android.OpenHandAccessibilityService"
+    enabled = next((line.split("=",1)[1] for line in evidence.splitlines()
+                    if line.startswith("enabled_accessibility_services=")), "")
+    bound = next((line for line in evidence.splitlines() if "Bound services:" in line), "")
+    return ((full_component in enabled.split(":") or SERVICE in enabled.split(":"))
+            and "accessibility_enabled=1" in evidence
+            and "Service[label="+SERVICE_LABEL+"," in bound
+            and "hasBound=true" in evidence)
 
 def find_accessibility_toggle(root):
     nodes = settings_nodes(root)
@@ -295,18 +307,43 @@ try:
         time.sleep(2)
         app()
         deadline=time.monotonic()+15
+        badge_confirmed=False
         while True:
             root,text = state("02-permission-after")
             acc = find(root,"tv_acc_status")
             overlay = find(root,"tv_overlay_status")
-            if (acc is not None and "已开启" in acc.get("text","") and
-                overlay is not None and "已开启" in overlay.get("text","")):
+            badge_confirmed = acc is not None and "已开启" in acc.get("text","")
+            if badge_confirmed and overlay is not None and "已开启" in overlay.get("text",""):
                 break
             if time.monotonic()>=deadline:
-                permission_diagnostics("02-permission-badge-not-confirmed")
-                raise RuntimeError("MainActivity permission badge not confirmed; consult Android binding diagnostics")
+                break
             time.sleep(3)
-        permission_diagnostics("02-accessibility-bound")
+        evidence=permission_diagnostics("02-accessibility-bind-evidence")
+        if not system_accessibility_bound(evidence):
+            raise RuntimeError("System did not independently confirm bound OpenHand accessibility service; no task attempted")
+        if not badge_confirmed:
+            # Actual Android grant and independently bound service are confirmed. Trigger
+            # onResume from Home to eliminate a stale MainActivity badge; no service stop.
+            print("Android independently reports bound service; refreshing actual MainActivity via Home/launch",flush=True)
+            shell("input","keyevent","3")
+            time.sleep(1)
+            launched=shell("am","start","-W","-f","0x10008000","-n",ACT)
+            print("Explicit MainActivity relaunch:",launched,flush=True)
+            time.sleep(2)
+            app()
+            root,text=state("02-permission-home-relaunch")
+            acc=find(root,"tv_acc_status")
+            overlay=find(root,"tv_overlay_status")
+            badge_confirmed=acc is not None and "已开启" in acc.get("text","")
+            evidence=permission_diagnostics("02-accessibility-after-relaunch")
+            if not system_accessibility_bound(evidence):
+                raise RuntimeError("Service did not remain bound after relaunch; no task attempted")
+        if overlay is None or "已开启" not in overlay.get("text",""):
+            raise RuntimeError("Overlay permission badge not confirmed")
+        if not badge_confirmed:
+            print("System grant/connection confirmed; app badge still disabled. Operator will make ONE ordinary offline Start attempt, respecting the app's own gate.",flush=True)
+        else:
+            print("Both actual MainActivity badges enabled; proceeding with offline demonstration.",flush=True)
         time.sleep(2)
         # Keep strict safety enabled; do not enter any API key.
         demo = locate("cb_offline_demo")
@@ -329,8 +366,19 @@ try:
             except RuntimeError: goal = None
         if goal is None or "Offline gesture channel test" not in goal.get("text",""):
             raise RuntimeError("Synthetic goal not present in real input")
+        # The ordinary Start button is the only attempted entry point. No direct AgentController
+        # invocation, private API or bypass of the app's own isConnected check.
         tap_node(locate("btn_start_task"))
-        time.sleep(4)
+        screen("05-start-immediate")
+        time.sleep(0.7)
+        screen("05-start-toast-window")
+        try:
+            immediate=dump("05-start-immediate-ui",retries=1)
+            immediate_text=" | ".join(n.get("text","") for n in immediate.iter("node") if n.get("text"))
+            print("Actual immediate Start UI:",immediate_text[:1800],flush=True)
+        except RuntimeError:
+            immediate_text=""
+        time.sleep(3)
         # The OpenHand setup screen itself may trigger its protection. That is real evidence.
         # Inspect actual state before any operator action.
         root, text = state("05-observed-start-state")
@@ -342,6 +390,9 @@ try:
         except RuntimeError:
             pass
         paused = any(token in text for token in ("PAUSED_FOR_USER","待人工接管","已暂停等待人工接管"))
+        if "IDLE" in text and not paused:
+            permission_diagnostics("05-start-gate-diagnostics")
+            print("Actual Start did not change app state from IDLE; no further task action attempted.",flush=True)
         if paused:
             # Go to a harmless real Settings screen as *operator* after an observed pause.
             # This is not represented as an OpenHand-controlled app launch.
