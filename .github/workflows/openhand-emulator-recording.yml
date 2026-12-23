@@ -257,7 +257,7 @@ jobs:
           unset DEEPSEEK_API_KEY
           adb reverse tcp:11434 tcp:11434
           # Child test harness never receives the provider key.
-          python3 tools/record-openhand-deepseek.py 2>&1 | tee recording-evidence/deepseek-task-interaction.log
+          python3 tools/record-openhand-real-web.py 2>&1 | tee recording-evidence/deepseek-task-interaction.log
       - name: Collect device evidence and sanitize resource lifecycle
         if: always()
         shell: bash
@@ -278,7 +278,7 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6, Node24
         if: always()
         with:
-          name: openhand-deepseek-task-suite-v1.0.4
+          name: openhand-real-web-demo-v1.0.4
           path: recording-evidence/
           if-no-files-found: error
           retention-days: 7

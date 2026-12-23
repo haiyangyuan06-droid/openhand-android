@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""True DeepSeek visual model task, isolated official APK, no API key or fabricated success.
+Uses same non-suppressing real Android evidence helper. Operator setup is separate
+from actual model-driven task; never issue calculator/clock arithmetic/timer gestures.
+"""
+import importlib.util, pathlib, time, re, json, shlex, urllib.parse
+spec=importlib.util.spec_from_file_location("oh",pathlib.Path(__file__).with_name("record-openhand-emulator.py"))
+oh=importlib.util.module_from_spec(spec);spec.loader.exec_module(oh)
+PKG=oh.PKG; OUT=oh.OUT
+MODEL="deepseek-flash"; URL="http://127.0.0.1:11434/v1"
+
+def set_field(rid,value):
+    node=oh.locate(rid)
+    old=node.get("text","")
+    oh.tap_node(node)
+    oh.shell("input","keyevent","123")  # MOVE_END, then delete prior real field text.
+    if old:
+        oh.shell("input","keyevent",*["67"]*len(old))
+    oh.shell("input","text",value.replace(" ","%s"))
+    oh.shell("input","keyevent","4")
+    n=oh.locate(rid,direction="up",attempts=5)
+    if n.get("text","")!=value:
+        raise RuntimeError("Actual field did not match requested value: "+rid)
+
+def checked(rid,want):
+    node=oh.locate(rid)
+    if (node.get("checked")=="true")!=want: oh.tap_node(node)
+    node=oh.find(oh.dump("config-"+rid),rid)
+    if node is None or (node.get("checked")=="true")!=want:
+        raise RuntimeError("Config checkbox not verified: "+rid)
+
+def choose_always():
+    oh.tap_node(oh.locate("sp_vision_mode"))
+    root=oh.dump("vision-mode-popup")
+    matching=[n for n in root.iter("node") if n.get("package")==PKG and n.get("text")=="始终附带截图"]
+    if len(matching)!=1: raise RuntimeError("ALWAYS visual option not unambiguously visible")
+    oh.tap_node(matching[0])
+    root=oh.dump("vision-mode-selected")
+    if not any(n.get("package")==PKG and n.get("text")=="始终附带截图" for n in root.iter("node")):
+        raise RuntimeError("ALWAYS visual mode not verified")
+
+
+# Test a real Android Chrome session on publicly available pages only. No third-party
+# registrations, logins, forms, chats, checkout, purchases, or applications.
+CHROME='com.android.chrome'
+SITES=[('01-shopping','https://m.jd.com/','On JD find a wireless office mouse under 200 CNY. Compare options and open a matching product detail showing price. Do not log in, chat, add to cart, buy, or pay.','shop'),
+       ('02-jobs','https://talent.baidu.com/jobs/','On Baidu Careers find an AI engineering internship in Beijing. Search or filter roles, read requirements, and open a matching role detail. Do not sign in or apply.','jobs')]
+assert all(len(g)<=200 for _,_,g,_ in SITES)
+
+def node_text(n):return ' '.join(x for x in [n.get('text',''),n.get('content-desc','')] if x).strip()
+
+def web_state(root):
+    ns=[n for n in root.iter('node') if n.get('package')==CHROME]
+    text=' | '.join(node_text(n) for n in ns if node_text(n))
+    url=next((n.get('text','') for n in ns if n.get('resource-id','').endswith('/url_bar')),'')
+    if not url:
+        url=next((n.get('text','') for n in ns if 'jd.com' in n.get('text','') or 'talent.baidu.com' in n.get('text','')),'')
+    return ns,text,url
+
+def is_blocked(text,url):
+    return bool(re.search(r'captcha|verify you are human|access denied|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|人机验证|滑动滑块|拖动滑块|访问受限|安全验证|请完成验证|请输入验证码',text,re.I) or re.search(r'passport\.|login\.',url,re.I))
+
+def launch_site(url,stage):
+    out=oh.shell('am','start','-W','-a','android.intent.action.VIEW','-d',shlex.quote(url),'-p',CHROME)
+    if 'Error:' in out:raise RuntimeError('Chrome start failed')
+    allowed={'Use without an account','Continue without an account','No thanks','Not now','Skip','Not now, thanks'}
+    for attempt in range(7):
+        time.sleep(2)
+        r=oh.dump(stage+'-browser-'+str(attempt));ns,text,address=web_state(r)
+        if is_blocked(text,address):oh.screen(stage+'-blocked');return False,'Site challenge/sign-in/network barrier'
+        # Only inert stock Chrome initial onboarding dismissal in an isolated no-account profile.
+        if any(t in text.lower() for t in ('welcome to chrome','sign in to chrome','make chrome your own','enhanced ad privacy','choose your search engine','turn on sync')):
+            matches=[n for n in ns if node_text(n) in allowed and n.get('enabled')=='true' and n.get('clickable')=='true']
+            if len(matches)==1:
+                print('Operator declined optional Chrome account/onboarding:',node_text(matches[0]),flush=True);oh.tap_node(matches[0]);continue
+            oh.screen(stage+'-onboarding-blocker');return False,'Chrome onboarding requires user action; no login or bypass'
+        expected='jd.com' if 'jd.com' in url else 'talent.baidu.com'
+        # Positive content check: do not spend model tokens on blank/network error pages.
+        if expected in address and len(text)>100 and any(t in text for t in ('京东','JD','招聘','百度','Baidu','搜索','Search','实习')):
+            oh.screen(stage+'-browser-ready');print('Verified actual website preflight URL:',address,flush=True);return True,address
+    oh.screen(stage+'-not-ready');return False,'No confirmed readable public website content'
+
+def verify_page(root,kind):
+    ns,text,url=web_state(root)
+    if not ns or is_blocked(text,url):return None
+    if kind=='shop':
+        # A genuine product detail, mouse title, and visible current numeric price.
+        if not re.search(r'(?:item\.m\.jd\.com|item\.jd\.com|wqs\.jd\.com/.*(?:item|product))',url,re.I):return None
+        if not re.search(r'鼠标|mouse',text,re.I):return None
+        prices=[]
+        for n in ns:
+            t=node_text(n)
+            for m in re.findall(r'(?:[¥￥]|人民币|京东价\s*|到手价\s*)\s*(\d{1,5}(?:\.\d{1,2})?)',t): prices.append(float(m))
+        if not any(0<v<200 for v in prices):return None
+        return {'url':url,'visible_prices':prices[:12],'evidence':'Actual mouse detail with an observed price below 200 CNY','text_excerpt':text[:350]}
+    if not ('talent.baidu.com' in url and re.search(r'/detail/|/position/|jobDetail',url,re.I)):return None
+    if not ('北京' in text or 'Beijing' in text):return None
+    if not ('实习' in text or 'INTERN' in url or 'intern' in text.lower()):return None
+    if not re.search(r'AI|人工智能|算法|模型|机器学习|研发',text,re.I):return None
+    if not re.search(r'岗位职责|职位描述|职位要求|工作职责|任职要求|工作内容|职责|要求',text):return None
+    return {'url':url,'evidence':'Actual Beijing AI-related internship detail and requirements','text_excerpt':text[:700]}
+
+def config():
+    oh.app();oh.enable_accessibility_real_ui();oh.shell('appops','set',PKG,'SYSTEM_ALERT_WINDOW','allow');oh.app();time.sleep(2)
+    if not oh.system_accessibility_bound(oh.permission_diagnostics('deepseek-bind')):raise RuntimeError('Service not bound')
+    set_field('et_base_url',URL);set_field('et_model',MODEL)
+    key=oh.locate('et_api_key');assert not key.get('text','') or key.get('text','').startswith('API Key')
+    choose_always();checked('cb_strict_safety',True);checked('cb_offline_demo',False)
+
+def trace_entries():
+    p=OUT/'deepseek-actual-requests.jsonl'
+    return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+def case(name,url,goal,kind):
+    result={'case':name,'goal':goal,'initial_url':url,'model':MODEL,'kind':kind,'target_result':None,'terminal':None,'verified_success':False,'operator_opened_initial_website':False,'markers':[]}
+    if not oh.shell('pm','path',CHROME,check=False).startswith('package:'): result['terminal']='stock Chrome missing';return result
+    ok,detail=launch_site(url,name+'-preflight');result['preflight']=detail
+    if not ok:result['terminal']='preflight blocked; no API calls';return result
+    baseline=len(trace_entries());oh.app();set_field('et_goal',goal);oh.state(name+'-prepared');deadline=time.monotonic()+180
+    for part in range(1,3):
+        recstart=time.monotonic()
+        def mark(event):result['markers'].append({'part':part,'event':event,'seconds':round(time.monotonic()-recstart,3)})
+        with oh.Recording(name+'-actual-'+str(part)):
+            if part==1:
+                start=oh.locate('btn_start_task');mark('user_start');oh.tap_node(start);oh.screen(name+'-start')
+            until=min(deadline,time.monotonic()+85);last_url=None
+            while time.monotonic()<until:
+                root=oh.dump(name+'-live-'+str(int(time.monotonic()*1000)),retries=1);ns,txt,addr=web_state(root)
+                if addr and addr!=last_url:
+                    last_url=addr;mark('real_navigation');print(name,'browser URL:',addr,flush=True)
+                observation=verify_page(root,kind)
+                if observation and result['target_result'] is None:
+                    result['target_result']=observation;oh.screen(name+'-verified-result');mark('verified_target_result');print('INDEPENDENT RESULT',name,observation,flush=True)
+                status=oh.find(root,'tv_run_status');hud=oh.find(root,'hud_status_text');st=' | '.join(n.get('text','') for n in (status,hud) if n is not None);print(name,'status:',st,flush=True)
+                if is_blocked(txt,addr) and not oh.is_main_ui(root):
+                    result['terminal']='website challenge or login barrier; stopped, no workaround';mark('site_barrier');stop=oh.find(root,'hud_btn_stop')
+                    if stop is not None and stop.get('enabled')=='true':oh.tap_node(stop)
+                    else:oh.shell('am','force-stop',PKG,check=False)
+                    break
+                if any(t in st for t in ('PAUSED_FOR_USER','待人工接管','已暂停等待人工接管')):
+                    if not result['operator_opened_initial_website'] and oh.is_main_ui(root):
+                        # Start on the agreed website homepage only; no keyword/search/filter gestures by operator.
+                        mark('operator_opened_initial_website');ok,detail=launch_site(url,name+'-initial');result['operator_opened_initial_website']=True
+                        if not ok:result['terminal']='initial public site unavailable';break
+                        r=oh.dump(name+'-initial-page');resume=oh.find(r,'hud_btn_resume')
+                        if resume is None or resume.get('enabled')!='true':result['terminal']='no verified Resume on public page';break
+                        oh.tap_node(resume);mark('model_resumed')
+                    else:result['terminal']='safety pause, not overridden';mark('safety_pause');break
+                elif 'COMPLETED' in st or '已完成 ·' in st:result['terminal']='application completed';mark('app_completed');time.sleep(1);break
+                elif any(t in st for t in ('ERROR','STOPPED','出错 ·','已停止 ·')):result['terminal']='application error or stopped';mark('app_stopped');break
+                time.sleep(0.8)
+        if result['terminal'] or time.monotonic()>=deadline:break
+    result['terminal']=result['terminal'] or 'timeout';calls=trace_entries()[baseline:];result['model_calls']=len(calls);result['successful_visual_calls']=sum(x.get('http_status')==200 and x.get('image_count')==1 and x.get('action') is not None for x in calls)
+    result['verified_success']=bool(result['terminal']=='application completed' and result['successful_visual_calls']>0 and result['target_result'])
+    if result['terminal']=='timeout':
+        r=oh.dump(name+'-timeout-check');stop=oh.find(r,'hud_btn_stop')
+        if stop is not None and stop.get('enabled')=='true':oh.tap_node(stop)
+        else:oh.shell('am','force-stop',PKG,check=False);raise RuntimeError('Cannot confirm controlled stop; suite halted')
+    oh.app();oh.screen(name+'-final-log');return result
+
+results=[]
+try:
+    config()
+    for args in SITES:
+        try:
+            r=case(*args);results.append(r);print('CASE RESULT',json.dumps(r,ensure_ascii=False),flush=True)
+        finally:(OUT/'deepseek-suite-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+finally:oh.shell('am','force-stop',PKG,check=False)
+if not all(r['verified_success'] for r in results) or len(results)!=len(SITES):raise SystemExit('Some case not verified; report per-case outcomes')
