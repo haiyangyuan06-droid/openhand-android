@@ -1,10 +1,10 @@
-name: OpenHand isolated real APK recording
+name: OpenHand isolated real local VLM task
 
 # Temporary evidence branch only. No signing secrets, releases, publishing or write permission.
 on:
   push:
     branches:
-      - recording/openhand-real-vlm
+      - recording/openhand-vlm-task
   workflow_dispatch:
 
 permissions:
@@ -13,7 +13,7 @@ permissions:
 jobs:
   record:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     env:
       # This is the actual public v1.0.4 release, not the unreleased v1.0.5 candidate.
       APK_VERSION: '1.0.4'
@@ -243,11 +243,16 @@ jobs:
           [ -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ] || packages+=("build-tools;35.0.0")
           if [ "${#packages[@]}" -gt 0 ]; then timeout 600 sdkmanager "${packages[@]}"; fi
           bash tools/build-evidence-inspector.sh 2>&1 | tee recording-evidence/inspector-build.log
-      - name: Record real app and verify offline demo outcome
+      - name: Provision and benchmark pinned true local vision model
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/record-openhand-emulator.py 2>&1 | tee recording-evidence/interaction.log
+          bash tools/setup-local-vlm.sh 2>&1 | tee recording-evidence/vlm-provision.log
+      - name: Perform and independently verify actual calculator or timer task
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/record-openhand-vlm.py 2>&1 | tee recording-evidence/vlm-task-interaction.log
       - name: Collect device evidence and sanitize resource lifecycle
         if: always()
         shell: bash
@@ -259,6 +264,8 @@ jobs:
             [ -f "$clip" ] || continue
             ffprobe -v error -show_format -show_streams "$clip" > "$clip.ffprobe.txt" || true
           done
+          timeout 10 adb reverse --remove tcp:11434 || true
+          if [ -f "$RUNNER_TEMP/openhand-ollama.pid" ]; then kill "$(cat "$RUNNER_TEMP/openhand-ollama.pid")" 2>/dev/null || true; fi
           timeout 15 adb emu kill || true
           if [ -f /tmp/openhand-emulator.pid ]; then
             kill "$(cat /tmp/openhand-emulator.pid)" 2>/dev/null || true
@@ -267,7 +274,7 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6, Node24
         if: always()
         with:
-          name: openhand-real-emulator-v1.0.4
+          name: openhand-real-vlm-task-v1.0.4
           path: recording-evidence/
           if-no-files-found: error
           retention-days: 7

@@ -294,154 +294,158 @@ class Recording:
             raise RuntimeError("No actual recording could be retrieved")
         return False
 
-try:
-    with Recording("01-real-onboarding"):
-        app()
-        root, text = state("01-permission-before")
-        if find(root,"tv_acc_status") is None:
-            raise RuntimeError("Main activity permission card missing")
-        time.sleep(2)
-        # Dedicated synthetic emulator: accessibility must be granted using the actual
-        # Android Settings UI, not by forcing a secure settings database value.
-        try:
-            enable_accessibility_real_ui()
-        finally:
-            permission_diagnostics("02-accessibility-diagnostics")
-        # Overlay setup remains a documented shell grant on the isolated emulator only.
-        shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","allow")
-        time.sleep(2)
-        app()
-        deadline=time.monotonic()+15
-        badge_confirmed=False
-        while True:
-            root,text = state("02-permission-after")
-            acc = find(root,"tv_acc_status")
-            overlay = find(root,"tv_overlay_status")
-            badge_confirmed = acc is not None and "已开启" in acc.get("text","")
-            if badge_confirmed and overlay is not None and "已开启" in overlay.get("text",""):
-                break
-            if time.monotonic()>=deadline:
-                break
-            time.sleep(3)
-        evidence=permission_diagnostics("02-accessibility-bind-evidence")
-        if not system_accessibility_bound(evidence):
-            raise RuntimeError("System did not independently confirm bound OpenHand accessibility service; no task attempted")
-        if not badge_confirmed:
-            # Actual Android grant and independently bound service are confirmed. Trigger
-            # onResume from Home to eliminate a stale MainActivity badge; no service stop.
-            print("Android independently reports bound service; refreshing actual MainActivity via Home/launch",flush=True)
-            shell("input","keyevent","3")
-            time.sleep(1)
-            launched=shell("am","start","-W","-f","0x10008000","-n",ACT)
-            print("Explicit MainActivity relaunch:",launched,flush=True)
+def main():
+    try:
+        with Recording("01-real-onboarding"):
+            app()
+            root, text = state("01-permission-before")
+            if find(root,"tv_acc_status") is None:
+                raise RuntimeError("Main activity permission card missing")
+            time.sleep(2)
+            # Dedicated synthetic emulator: accessibility must be granted using the actual
+            # Android Settings UI, not by forcing a secure settings database value.
+            try:
+                enable_accessibility_real_ui()
+            finally:
+                permission_diagnostics("02-accessibility-diagnostics")
+            # Overlay setup remains a documented shell grant on the isolated emulator only.
+            shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","allow")
             time.sleep(2)
             app()
-            root,text=state("02-permission-home-relaunch")
-            acc=find(root,"tv_acc_status")
-            overlay=find(root,"tv_overlay_status")
-            badge_confirmed=acc is not None and "已开启" in acc.get("text","")
-            evidence=permission_diagnostics("02-accessibility-after-relaunch")
+            deadline=time.monotonic()+15
+            badge_confirmed=False
+            while True:
+                root,text = state("02-permission-after")
+                acc = find(root,"tv_acc_status")
+                overlay = find(root,"tv_overlay_status")
+                badge_confirmed = acc is not None and "已开启" in acc.get("text","")
+                if badge_confirmed and overlay is not None and "已开启" in overlay.get("text",""):
+                    break
+                if time.monotonic()>=deadline:
+                    break
+                time.sleep(3)
+            evidence=permission_diagnostics("02-accessibility-bind-evidence")
             if not system_accessibility_bound(evidence):
-                raise RuntimeError("Service did not remain bound after relaunch; no task attempted")
-        if overlay is None or "已开启" not in overlay.get("text",""):
-            raise RuntimeError("Overlay permission badge not confirmed")
-        if not badge_confirmed:
-            print("System grant/connection confirmed; app badge still disabled. Operator will make ONE ordinary offline Start attempt, respecting the app's own gate.",flush=True)
-        else:
-            print("Both actual MainActivity badges enabled; proceeding with offline demonstration.",flush=True)
-        time.sleep(2)
-        # Keep strict safety enabled; do not enter any API key.
-        demo = locate("cb_offline_demo")
-        if demo.get("checked") != "true":
-            tap_node(demo)
-        root = dump("03-offline-checkbox")
-        checked = find(root,"cb_offline_demo")
-        if checked is None or checked.get("checked") != "true":
-            raise RuntimeError("Actual offline mode not selected")
-        screen("03-offline-checkbox")
-        time.sleep(2)
-    with Recording("02-real-offline-demo"):
-        tap_node(locate("et_goal"))
-        shell("input","text","Offline%sgesture%schannel%stest")
-        shell("input","keyevent","4")
-        root, text = state("04-synthetic-goal")
-        goal = find(root,"et_goal")
-        if goal is None:
-            try: goal = locate("et_goal",direction="up",attempts=4)
-            except RuntimeError: goal = None
-        if goal is None or "Offline gesture channel test" not in goal.get("text",""):
-            raise RuntimeError("Synthetic goal not present in real input")
-        # The ordinary Start button is the only attempted entry point. No direct AgentController
-        # invocation, private API or bypass of the app's own isConnected check.
-        tap_node(locate("btn_start_task"))
-        screen("05-start-immediate")
-        time.sleep(0.7)
-        screen("05-start-toast-window")
-        try:
-            immediate=dump("05-start-immediate-ui",retries=1)
-            immediate_text=" | ".join(n.get("text","") for n in immediate.iter("node") if n.get("text"))
-            print("Actual immediate Start UI:",immediate_text[:1800],flush=True)
-        except RuntimeError:
-            immediate_text=""
-        time.sleep(3)
-        # The OpenHand setup screen itself may trigger its protection. That is real evidence.
-        # Inspect actual state before any operator action.
-        root, text = state("05-observed-start-state")
-        # Status may be below the fold. Search only the app's real run-status resource.
-        try:
-            run_status = locate("tv_run_status")
-            text = text + " | " + run_status.get("text","")
-            screen("05-observed-run-status")
-        except RuntimeError:
-            pass
-        paused = any(token in text for token in ("PAUSED_FOR_USER","待人工接管","已暂停等待人工接管"))
-        if "IDLE" in text and not paused:
-            permission_diagnostics("05-start-gate-diagnostics")
-            print("Actual Start did not change app state from IDLE; no further task action attempted.",flush=True)
-        if paused:
-            # Go to a harmless real Settings screen as *operator* after an observed pause.
-            # This is not represented as an OpenHand-controlled app launch.
-            print("Operator opens Android Display settings after actual safety pause",flush=True)
-            shell("am","start","-W","-a","android.settings.DISPLAY_SETTINGS")
+                raise RuntimeError("System did not independently confirm bound OpenHand accessibility service; no task attempted")
+            if not badge_confirmed:
+                # Actual Android grant and independently bound service are confirmed. Trigger
+                # onResume from Home to eliminate a stale MainActivity badge; no service stop.
+                print("Android independently reports bound service; refreshing actual MainActivity via Home/launch",flush=True)
+                shell("input","keyevent","3")
+                time.sleep(1)
+                launched=shell("am","start","-W","-f","0x10008000","-n",ACT)
+                print("Explicit MainActivity relaunch:",launched,flush=True)
+                time.sleep(2)
+                app()
+                root,text=state("02-permission-home-relaunch")
+                acc=find(root,"tv_acc_status")
+                overlay=find(root,"tv_overlay_status")
+                badge_confirmed=acc is not None and "已开启" in acc.get("text","")
+                evidence=permission_diagnostics("02-accessibility-after-relaunch")
+                if not system_accessibility_bound(evidence):
+                    raise RuntimeError("Service did not remain bound after relaunch; no task attempted")
+            if overlay is None or "已开启" not in overlay.get("text",""):
+                raise RuntimeError("Overlay permission badge not confirmed")
+            if not badge_confirmed:
+                print("System grant/connection confirmed; app badge still disabled. Operator will make ONE ordinary offline Start attempt, respecting the app's own gate.",flush=True)
+            else:
+                print("Both actual MainActivity badges enabled; proceeding with offline demonstration.",flush=True)
             time.sleep(2)
-            root, text = state("06-operator-display-settings")
-            resume = find(root,"hud_btn_resume")
-            if resume is not None and resume.get("enabled") == "true":
-                tap_node(resume)
-                time.sleep(9)
-                state("07-after-real-hud-resume")
-            else:
-                print("HUD resume button unavailable in UI dump; do not guess coordinates",flush=True)
-        app()
-        root, text = state("08-return-to-app")
-        try:
-            status = locate("tv_run_status")
-            screen("09-final-run-status")
-            # Logs can be below the fold; locate by actual ID rather than assuming visibility.
-            logs = locate("tv_logs")
-            dump("09-final-run-log")
-            print("ACTUAL_FINAL_STATUS:",status.get("text",""),flush=True)
-            if logs is not None:
-                print("ACTUAL_FINAL_LOG:",logs.get("text",""),flush=True)
-            screen("09-final-run-log")
-            value = status.get("text","")
-            if ("COMPLETED" in value or "离线演示完成" in value) and logs is not None and "离线" in logs.get("text",""):
-                result = "Offline demonstration completed on Android emulator; verified from app's actual state/log. Not a commercial visual-model task or true physical phone."
-            else:
-                result = "Real APK and UI recorded; offline demonstration NOT verified as completed. Actual status: " + value
-            (OUT/"result.txt").write_text(result,encoding="utf-8")
-            print(result,flush=True)
+            # Keep strict safety enabled; do not enter any API key.
+            demo = locate("cb_offline_demo")
+            if demo.get("checked") != "true":
+                tap_node(demo)
+            root = dump("03-offline-checkbox")
+            checked = find(root,"cb_offline_demo")
+            if checked is None or checked.get("checked") != "true":
+                raise RuntimeError("Actual offline mode not selected")
+            screen("03-offline-checkbox")
+            time.sleep(2)
+        with Recording("02-real-offline-demo"):
+            tap_node(locate("et_goal"))
+            shell("input","text","Offline%sgesture%schannel%stest")
+            shell("input","keyevent","4")
+            root, text = state("04-synthetic-goal")
+            goal = find(root,"et_goal")
+            if goal is None:
+                try: goal = locate("et_goal",direction="up",attempts=4)
+                except RuntimeError: goal = None
+            if goal is None or "Offline gesture channel test" not in goal.get("text",""):
+                raise RuntimeError("Synthetic goal not present in real input")
+            # The ordinary Start button is the only attempted entry point. No direct AgentController
+            # invocation, private API or bypass of the app's own isConnected check.
+            tap_node(locate("btn_start_task"))
+            screen("05-start-immediate")
+            time.sleep(0.7)
+            screen("05-start-toast-window")
+            try:
+                immediate=dump("05-start-immediate-ui",retries=1)
+                immediate_text=" | ".join(n.get("text","") for n in immediate.iter("node") if n.get("text"))
+                print("Actual immediate Start UI:",immediate_text[:1800],flush=True)
+            except RuntimeError:
+                immediate_text=""
             time.sleep(3)
-        except RuntimeError as exc:
-            (OUT/"result.txt").write_text("Real recording; final app state not verified: "+str(exc),encoding="utf-8")
-            raise
-except Exception as e:
-    if not (OUT/"result.txt").exists():
-        (OUT/"result.txt").write_text("Actual recording attempt stopped: "+str(e),encoding="utf-8")
-    raise
-finally:
-    # No real device or accounts involved, but remove test grants and app from emulator.
-    shell("am","force-stop",PKG,check=False)
-    shell("settings","put","secure","enabled_accessibility_services","",check=False)
-    shell("settings","put","secure","accessibility_enabled","0",check=False)
-    shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","default",check=False)
+            # The OpenHand setup screen itself may trigger its protection. That is real evidence.
+            # Inspect actual state before any operator action.
+            root, text = state("05-observed-start-state")
+            # Status may be below the fold. Search only the app's real run-status resource.
+            try:
+                run_status = locate("tv_run_status")
+                text = text + " | " + run_status.get("text","")
+                screen("05-observed-run-status")
+            except RuntimeError:
+                pass
+            paused = any(token in text for token in ("PAUSED_FOR_USER","待人工接管","已暂停等待人工接管"))
+            if "IDLE" in text and not paused:
+                permission_diagnostics("05-start-gate-diagnostics")
+                print("Actual Start did not change app state from IDLE; no further task action attempted.",flush=True)
+            if paused:
+                # Go to a harmless real Settings screen as *operator* after an observed pause.
+                # This is not represented as an OpenHand-controlled app launch.
+                print("Operator opens Android Display settings after actual safety pause",flush=True)
+                shell("am","start","-W","-a","android.settings.DISPLAY_SETTINGS")
+                time.sleep(2)
+                root, text = state("06-operator-display-settings")
+                resume = find(root,"hud_btn_resume")
+                if resume is not None and resume.get("enabled") == "true":
+                    tap_node(resume)
+                    time.sleep(9)
+                    state("07-after-real-hud-resume")
+                else:
+                    print("HUD resume button unavailable in UI dump; do not guess coordinates",flush=True)
+            app()
+            root, text = state("08-return-to-app")
+            try:
+                status = locate("tv_run_status")
+                screen("09-final-run-status")
+                # Logs can be below the fold; locate by actual ID rather than assuming visibility.
+                logs = locate("tv_logs")
+                dump("09-final-run-log")
+                print("ACTUAL_FINAL_STATUS:",status.get("text",""),flush=True)
+                if logs is not None:
+                    print("ACTUAL_FINAL_LOG:",logs.get("text",""),flush=True)
+                screen("09-final-run-log")
+                value = status.get("text","")
+                if ("COMPLETED" in value or "离线演示完成" in value) and logs is not None and "离线" in logs.get("text",""):
+                    result = "Offline demonstration completed on Android emulator; verified from app's actual state/log. Not a commercial visual-model task or true physical phone."
+                else:
+                    result = "Real APK and UI recorded; offline demonstration NOT verified as completed. Actual status: " + value
+                (OUT/"result.txt").write_text(result,encoding="utf-8")
+                print(result,flush=True)
+                time.sleep(3)
+            except RuntimeError as exc:
+                (OUT/"result.txt").write_text("Real recording; final app state not verified: "+str(exc),encoding="utf-8")
+                raise
+    except Exception as e:
+        if not (OUT/"result.txt").exists():
+            (OUT/"result.txt").write_text("Actual recording attempt stopped: "+str(e),encoding="utf-8")
+        raise
+    finally:
+        # No real device or accounts involved, but remove test grants and app from emulator.
+        shell("am","force-stop",PKG,check=False)
+        shell("settings","put","secure","enabled_accessibility_services","",check=False)
+        shell("settings","put","secure","accessibility_enabled","0",check=False)
+        shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","default",check=False)
+
+if __name__ == "__main__":
+    main()
