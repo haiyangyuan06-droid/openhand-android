@@ -14,6 +14,7 @@ class AgentControllerSimulationTest {
     private val baseConfig = AgentConfig(
         baseUrl = "https://mock.local/v1",
         apiKey = "sk-test",
+        boundKeyOrigin = EndpointPolicy.originKeyOf("https://mock.local/v1"),
         model = "qwen-vl-plus",
         visionMode = VisionMode.SMART,
         maxSteps = 10,
@@ -694,6 +695,7 @@ class AgentControllerSimulationTest {
             baseConfig.copy(
                 baseUrl = "https://api.openai.com/v1",
                 apiKey = "sk-qwen-key",
+        boundKeyOrigin = EndpointPolicy.originKeyOf("https://api.openai.com/v1"),
                 boundKeyOrigin = "https://dashscope.aliyuncs.com:443"
             )
         )
@@ -745,6 +747,7 @@ class AgentControllerSimulationTest {
                         AgentConfig(
                             baseUrl = "https://mock.invalid/v1",
                             apiKey = "dummy",
+        boundKeyOrigin = EndpointPolicy.originKeyOf("https://mock.invalid/v1"),
                             model = "mock",
                             visionMode = mode,
                             strictSafetyMode = false,

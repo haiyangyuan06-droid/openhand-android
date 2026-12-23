@@ -268,8 +268,9 @@ class MainActivity : AppCompatActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             val cfg = readConfigFromForm()
             val saveRes = AgentRuntime.saveConfig(this, cfg)
-            if (!saveRes.ok && saveRes.warning != null) {
-                Toast.makeText(this, saveRes.warning, Toast.LENGTH_LONG).show()
+            if (!saveRes.ok) {
+                Toast.makeText(this, saveRes.warning ?: getString(R.string.toast_cfg_save_err), Toast.LENGTH_LONG).show()
+                return@setOnClickListener
             }
 
             if (!OpenHandAccessibilityService.isConnected()) {

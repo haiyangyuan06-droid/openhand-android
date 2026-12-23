@@ -35,7 +35,8 @@ data class UiElement(
     val scrollable: Boolean = false,
     val isPassword: Boolean = false,
     val checked: Boolean = false,
-    val hintText: String = ""
+    val hintText: String = "",
+    val nativeUniqueId: String = ""
 ) {
     val label: String
         get() = when {
@@ -83,7 +84,8 @@ data class ScreenSnapshot(
     val treeScanTruncated: Boolean = false,
     /** True when the active window hosts a WebView / SurfaceView / FlutterView where text tree may be blind. */
     val hasOpaqueWebOrSurface: Boolean = false,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val windowId: Int? = null
 ) {
     fun findElement(id: Int?): UiElement? = if (id == null) null else elements.firstOrNull { it.id == id }
 
@@ -223,7 +225,8 @@ data class StepRecord(
     val capturedScreenshotLocally: Boolean = usedVision,
     val sentScreenshotToModel: Boolean = usedVision,
     val sentUiTextToModel: Boolean = false,
-    val pausedForSafety: Boolean = blockedBySafety
+    val pausedForSafety: Boolean = blockedBySafety,
+    val executionOutcome: ExecutionOutcome? = null
 )
 
 data class AgentUiState(
@@ -237,7 +240,10 @@ data class AgentUiState(
     val history: List<StepRecord> = emptyList()
 )
 
+enum class ExecutionOutcome { CONFIRMED, FAILED, INPUT_FAILED, INPUT_WRITTEN, INPUT_SUBMIT_FAILED, INPUT_SUBMIT_ACCEPTED }
+
 data class ExecutionResult(
     val success: Boolean,
-    val message: String
+    val message: String,
+    val outcome: ExecutionOutcome = if (success) ExecutionOutcome.CONFIRMED else ExecutionOutcome.FAILED
 )

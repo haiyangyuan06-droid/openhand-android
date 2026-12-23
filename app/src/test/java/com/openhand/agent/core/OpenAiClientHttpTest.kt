@@ -36,7 +36,7 @@ class OpenAiClientHttpTest {
                 .setBody("""{"choices":[{"message":{"content":"{\"action\":\"click\",\"id\":3}"}}]}""")
         )
 
-        val client = OpenAiCompatibleClient(baseUrl, "sk-demo-key", "qwen-vl-plus")
+        val client = OpenAiCompatibleClient(baseUrl, "sk-demo-key", "qwen-vl-plus", boundKeyOrigin = EndpointPolicy.originKeyOf(baseUrl))
         val reply = client.decideNextAction("SYS", "USER_PROMPT", "AAAA_JPEG_B64")
 
         assertEquals("""{"action":"click","id":3}""", reply)
@@ -85,7 +85,7 @@ class OpenAiClientHttpTest {
                 .setBody("""{"choices":[{"message":{"content":"{\"action\":\"done\",\"summary\":\"ok\"}"}}]}""")
         )
 
-        val client = OpenAiCompatibleClient(baseUrl, "sk-retry", "gemini-2.5-flash")
+        val client = OpenAiCompatibleClient(baseUrl, "sk-retry", "gemini-2.5-flash", boundKeyOrigin = EndpointPolicy.originKeyOf(baseUrl))
         val reply = client.decideNextAction("SYS", "PROMPT", null)
         assertEquals(2, server.requestCount)
         assertTrue(reply.contains("done"))
@@ -99,7 +99,7 @@ class OpenAiClientHttpTest {
                 .setBody("""{"error":{"message":"Incorrect API key provided"}}""")
         )
 
-        val client = OpenAiCompatibleClient(baseUrl, "sk-bad", "gpt-4o-mini")
+        val client = OpenAiCompatibleClient(baseUrl, "sk-bad", "gpt-4o-mini", boundKeyOrigin = EndpointPolicy.originKeyOf(baseUrl))
         var caught: IOException? = null
         try {
             client.decideNextAction("SYS", "PROMPT", null)
@@ -118,7 +118,7 @@ class OpenAiClientHttpTest {
                 .setBody("""{"choices":[{"message":{"content":[{"type":"text","text":"{\"action\":\"scroll\",\"direction\":\"down\"}"}]}}]}""")
         )
 
-        val client = OpenAiCompatibleClient(baseUrl, "sk-arr", "gpt-4o-mini")
+        val client = OpenAiCompatibleClient(baseUrl, "sk-arr", "gpt-4o-mini", boundKeyOrigin = EndpointPolicy.originKeyOf(baseUrl))
         val reply = client.decideNextAction("SYS", "PROMPT", null)
         val parsed = ActionParser.parse(reply)
         assertTrue(parsed is AgentAction.Scroll)

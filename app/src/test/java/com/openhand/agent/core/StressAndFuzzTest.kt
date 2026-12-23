@@ -113,6 +113,7 @@ class StressAndFuzzTest {
         val cfg = AgentConfig(
             baseUrl = "https://mock.local/v1",
             apiKey = "sk-stress",
+        boundKeyOrigin = EndpointPolicy.originKeyOf("https://mock.local/v1"),
             model = "qwen-vl-plus",
             maxSteps = 5,
             stepDelayMs = 0L
