@@ -116,34 +116,9 @@ object AgentRuntime {
         val savedBaseUrl = sp.getString("base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1").orEmpty()
         val originKey = EndpointPolicy.originKeyOf(savedBaseUrl)
 
-        var apiKey = if (originKey.isNotEmpty()) KeystoreAesGcmVault.getKeyForOrigin(context, originKey) else ""
-
-        // One-time migration from v1.0.3 global EncryptedSharedPreferences -> v1.0.4 per-origin KeystoreAesGcmVault
-        if (apiKey.isBlank() && originKey.isNotEmpty()) {
-            val legacyEnc = legacyEncryptedPrefs(context)
-            val legacyEncKey = legacyEnc?.getString("api_key", "").orEmpty()
-            if (legacyEncKey.isNotBlank()) {
-                val res = KeystoreAesGcmVault.putKeyForOrigin(context, originKey, legacyEncKey)
-                apiKey = legacyEncKey
-                if (res.persistedToKeystore) {
-                    legacyEnc?.edit()?.remove("api_key")?.apply()
-                }
-            }
-        }
-
-        // One-time migration from v1.0.0 legacy plaintext api_key ONLY after encrypted write succeeds & verifies
-        val legacyPlainKey = sp.getString("api_key", "").orEmpty()
-        if (legacyPlainKey.isNotBlank()) {
-            if (apiKey.isBlank() && originKey.isNotEmpty()) {
-                apiKey = legacyPlainKey
-                val res = KeystoreAesGcmVault.putKeyForOrigin(context, originKey, legacyPlainKey)
-                if (res.persistedToKeystore) {
-                    sp.edit().remove("api_key").apply()
-                }
-            } else if (apiKey.isNotBlank()) {
-                sp.edit().remove("api_key").apply()
-            }
-        }
+        // Legacy global credentials did not record a trustworthy provider origin. Never
+        // silently bind them to the currently configured URL. User must re-enter if needed.
+        val apiKey = if (originKey.isNotEmpty()) KeystoreAesGcmVault.getKeyForOrigin(context, originKey) else ""
 
         val visionStr = sp.getString("vision_mode", VisionMode.SMART.name) ?: VisionMode.SMART.name
         return AgentConfig(
@@ -167,7 +142,13 @@ object AgentRuntime {
         val originKey = EndpointPolicy.originKeyOf(cleanUrl)
         val cleanKey = config.apiKey.trim()
 
+        val endpoint = EndpointPolicy.parseEndpoint(cleanUrl).getOrNull()
+        if (endpoint == null || !endpoint.isTransportAllowed ||
+            (cleanKey.isNotEmpty() && config.boundKeyOrigin != originKey)) {
+            return SaveConfigResult(false, "接口地址或密钥来源未验证，拒绝保存")
+        }
         val vaultRes = KeystoreAesGcmVault.putKeyForOrigin(context, originKey, cleanKey)
+        if (!vaultRes.persistedToKeystore) return SaveConfigResult(false, vaultRes.warning ?: "加密存储未确认，拒绝保存")
 
         val editor = sp.edit()
             .putString("base_url", cleanUrl)
@@ -183,8 +164,10 @@ object AgentRuntime {
         if (vaultRes.persistedToKeystore || cleanKey.isEmpty()) {
             editor.remove("api_key")
         }
-        editor.apply()
-
-        return SaveConfigResult(ok = vaultRes.warning == null, warning = vaultRes.warning)
+        if (!editor.commit()) return SaveConfigResult(false, "配置写入未确认，请重试")
+        // Old unbound credentials are never used. Clear only after the newly bound
+        // configuration has been durably saved.
+        legacyEncryptedPrefs(context)?.edit()?.remove("api_key")?.commit()
+        return SaveConfigResult(ok = true, warning = null)
     }
 }

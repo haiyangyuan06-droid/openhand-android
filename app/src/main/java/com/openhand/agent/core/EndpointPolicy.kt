@@ -42,6 +42,10 @@ object EndpointPolicy {
             return Result.failure(IllegalArgumentException("Base URL 格式不合法"))
         }
 
+        if (uri.rawQuery != null || uri.rawFragment != null) {
+            return Result.failure(IllegalArgumentException("Base URL 不允许查询参数或片段"))
+        }
+
         val scheme = uri.scheme?.lowercase()
             ?: return Result.failure(IllegalArgumentException("Base URL 缺少协议头（仅支持 https:// 或本机 http://）"))
         if (scheme != "http" && scheme != "https") {

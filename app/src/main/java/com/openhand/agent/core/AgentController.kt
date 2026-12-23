@@ -86,7 +86,7 @@ class AgentController(
                 }
                 return
             }
-            if (config.apiKey.isNotBlank() && config.boundKeyOrigin.isNotBlank() && config.boundKeyOrigin != ep.originKey) {
+            if (config.apiKey.isNotBlank() && config.boundKeyOrigin != ep.originKey) {
                 _state.update {
                     it.copy(
                         status = AgentRunStatus.ERROR,
@@ -204,7 +204,7 @@ class AgentController(
                     "复检发现目标输入框「${matched.label}」已变为密码框，已中止输入交由你本人填写。"
                 )
             }
-            if (!matched.editable && !orig.editable) {
+            if (!matched.editable || !orig.editable) {
                 return RebindOutcome.Failed(
                     SafetyCategory.LAYOUT_SHIFTED,
                     "复检发现目标控件「${matched.label}」不再是可编辑输入框，已中止输入。"
@@ -320,7 +320,8 @@ class AgentController(
 
                 // Step 1 & 2: Two-phase capture so SMART never captures unnecessary screenshots on text-rich pages
                 var capturedLocally = false
-                val snapshot: ScreenSnapshot = when (config.visionMode) {
+                val effectiveVisionMode = if (config.offlineDemoMode) VisionMode.TEXT_ONLY else config.visionMode
+                val snapshot: ScreenSnapshot = when (effectiveVisionMode) {
                     VisionMode.ALWAYS -> {
                         capturedLocally = true
                         capturer.capture(includeScreenshot = true)
@@ -381,7 +382,9 @@ class AgentController(
                 val screenHash = stuckDetector.computeHash(snapshot)
 
                 // Stage-1 Local Safety Guard on final snapshot (catches screenshot blackout/capture failure or newly changed content)
-                val screenSafety = SafetyGuard.inspectScreen(
+                val screenSafety = if (snapshot.packageName.isBlank()) {
+                    SafetyVerdict(true, SafetyCategory.UNKNOWN_TARGET, "前台窗口无法确认，未发送内容，已暂停")
+                } else SafetyGuard.inspectScreen(
                     snapshot = snapshot,
                     strictMode = config.strictSafetyMode,
                     protectWeChatCompletely = config.protectWeChatCompletely
@@ -423,7 +426,7 @@ class AgentController(
                 // Step 3: Decide whether to attach SoM screenshot
                 val attachVision = PromptBuilder.shouldAttachVision(
                     snapshot = snapshot,
-                    mode = config.visionMode,
+                    mode = effectiveVisionMode,
                     isStuck = lastStuckStatus.isStuck
                 )
                 val sentScreenshot = attachVision && !snapshot.screenshotBase64.isNullOrBlank()
@@ -536,12 +539,12 @@ class AgentController(
                 }
 
                 // Step 4: Unified pre-execution TOCTOU check across ALL executable actions
-                val freshWantScreenshot = sentScreenshot || config.visionMode == VisionMode.ALWAYS
+                val freshWantScreenshot = sentScreenshot || effectiveVisionMode == VisionMode.ALWAYS
                 if (freshWantScreenshot) capturedLocally = true
                 val fresh = capturer.capture(includeScreenshot = freshWantScreenshot)
-                val pkgChanged = snapshot.packageName.isNotBlank() &&
-                    fresh.packageName.isNotBlank() &&
-                    fresh.packageName != snapshot.packageName
+                val pkgChanged = snapshot.packageName.isBlank() || fresh.packageName.isBlank() ||
+                    fresh.packageName != snapshot.packageName ||
+                    (snapshot.windowId != null && fresh.windowId != snapshot.windowId)
 
                 if (pkgChanged) {
                     val reason = "等待模型期间前台应用已切换（${snapshot.packageName} -> ${fresh.packageName}），已取消本次操作防止误执行。"
@@ -661,7 +664,9 @@ class AgentController(
                         capturedScreenshotLocally = capturedLocally,
                         sentScreenshotToModel = sentScreenshot,
                         sentUiTextToModel = sentUiText,
-                        pausedForSafety = false
+                        pausedForSafety = !execResult.success && !config.offlineDemoMode,
+                        blockedBySafety = !execResult.success && !config.offlineDemoMode,
+                        executionOutcome = execResult.outcome
                     )
                 )
                 _state.update { it.copy(history = history.toList()) }
@@ -673,6 +678,17 @@ class AgentController(
                             statusMessage = "离线演示失败：无障碍手势执行未通过（${execResult.message}），请检查无障碍服务或系统受限设置。",
                             history = history.toList()
                         )
+                    }
+                    return
+                }
+
+                if (!execResult.success) {
+                    // Never ask the model to continue from an unverified side effect. Even on resume,
+                    // this interrupted task does not claim completion; user must start a fresh task.
+                    if (pauseForUser(execResult.message, SafetyCategory.UNKNOWN_TARGET, history)) {
+                        _state.update { it.copy(status = AgentRunStatus.STOPPED,
+                            statusMessage = "操作未确认，任务已停止；请核对结果后重新发起任务。",
+                            history = history.toList()) }
                     }
                     return
                 }
