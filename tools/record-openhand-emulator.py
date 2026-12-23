@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record the real APK on an isolated, freshly provisioned emulator.
 No real accounts, model keys, external LLM calls, composited mockups, or fake success.
-Permission grants are documented test setup using Android shell, not simulated user taps.
+Accessibility is granted via actual Android Settings UI; shell sets overlay only on this isolated emulator.
 """
 import pathlib
 import re
@@ -14,6 +14,8 @@ OUT.mkdir(exist_ok=True)
 PKG = "com.openhand.agent"
 ACT = PKG + "/.android.MainActivity"
 SERVICE = PKG + "/.android.OpenHandAccessibilityService"
+SERVICE_LABEL = "OpenHand 视觉大模型操控服务"
+SETTINGS_PKG = "com.android.settings"
 
 def adb(*args, timeout=30, check=True):
     p = subprocess.run(["adb", *args], capture_output=True, timeout=timeout, check=check)
@@ -83,6 +85,118 @@ def state(label):
     print(label + ": " + text[:1800], flush=True)
     return root, text
 
+def setting_text(node):
+    return (node.get("text","") + " " + node.get("content-desc","")).strip()
+
+def settings_nodes(root):
+    return [n for n in root.iter("node") if n.get("package") == SETTINGS_PKG]
+
+def setting_service_row(root):
+    # The exact accessibility service label is from the signed v1.0.4 resources.
+    rows = [n for n in settings_nodes(root) if setting_text(n) in (SERVICE_LABEL, "OpenHand")]
+    exact = [n for n in rows if setting_text(n) == SERVICE_LABEL]
+    if len(exact) == 1:
+        return exact[0]
+    return rows[0] if len(rows) == 1 else None
+
+def permission_diagnostics(label):
+    # Read-only Android evidence, captured before any cleanup/force-stop.
+    lines = [
+        "enabled_accessibility_services=" + shell("settings","get","secure","enabled_accessibility_services",check=False),
+        "accessibility_enabled=" + shell("settings","get","secure","accessibility_enabled",check=False),
+        "=== dumpsys accessibility ===",
+        shell("dumpsys","accessibility",timeout=20,check=False),
+        "=== dumpsys app services ===",
+        shell("dumpsys","activity","services",PKG,timeout=20,check=False),
+        "=== app-related logcat ===",
+        "\n".join(line for line in adb("logcat","-d","-t","1500",timeout=20,check=False).splitlines()
+                  if any(word in line.lower() for word in ("openhand","accessibility","securityexception","permission denial")))
+    ]
+    (OUT/(label+".txt")).write_text("\n".join(lines),encoding="utf-8")
+    print(label + ": " + lines[0] + "; " + lines[1],flush=True)
+
+def find_accessibility_toggle(root):
+    nodes = settings_nodes(root)
+    parents = {child:parent for parent in root.iter() for child in parent}
+    switches = [n for n in nodes if n.get("enabled")=="true" and
+                n.get("checkable")=="true" and ("Switch" in n.get("class","") or n.get("resource-id","").endswith("/switch_widget"))]
+    safe_candidates = []
+    for node in switches:
+        cursor = node
+        for _ in range(4):
+            label = " ".join(setting_text(n) for n in cursor.iter("node")).lower()
+            if "shortcut" in label or "快捷" in label:
+                break
+            if ("use openhand" in label or "使用 openhand" in label or "使用openhand" in label or
+                "allow openhand" in label):
+                safe_candidates.append(node)
+                break
+            cursor = parents.get(cursor)
+            if cursor is None:
+                break
+    if len(safe_candidates)==1:
+        return safe_candidates[0]
+    # If there is exactly one switch on the confirmed OpenHand detail page, it is unambiguous.
+    if len(switches)==1:
+        return switches[0]
+    return None
+
+def enable_accessibility_real_ui():
+    tap_node(locate("btn_open_acc"))
+    root,text = state("02-android-accessibility-settings")
+    row = setting_service_row(root)
+    for i in range(6):
+        if row is not None:
+            break
+        # Some builds put the installed service under a dedicated downloaded apps page.
+        subrows = [n for n in settings_nodes(root) if setting_text(n).lower() in
+                   ("downloaded apps","installed apps","installed services","已下载的应用","已安装的应用","已安装的服务")]
+        if len(subrows)==1:
+            tap_node(subrows[0])
+        else:
+            shell("input","swipe","360","1010","360","330","450")
+        root,text = state("02-service-search-"+str(i))
+        row = setting_service_row(root)
+    if row is None:
+        raise RuntimeError("Real Android accessibility list did not expose the exact OpenHand service; no shell-forced grant")
+    screen("02-openhand-service-list")
+    print("Operator taps exact OpenHand accessibility service in Android Settings",flush=True)
+    tap_node(row)
+    root,text = state("02-openhand-service-detail")
+    if "OpenHand" not in text:
+        raise RuntimeError("Settings did not show OpenHand service detail page")
+    lowered=text.lower()
+    if "restricted setting" in lowered or "受限设置" in text:
+        raise RuntimeError("Android denied accessibility as restricted; no bypass attempted")
+    toggle = find_accessibility_toggle(root)
+    if toggle is None:
+        raise RuntimeError("OpenHand accessibility main toggle not unambiguously identified")
+    if toggle.get("checked") != "true":
+        tap_node(toggle)
+        root,text = state("02-openhand-allow-dialog")
+        lower=text.lower()
+        if "restricted setting" in lower or "受限设置" in text:
+            raise RuntimeError("Android denied the requested permission; no bypass attempted")
+        # Tap only an explicit, affirmative system confirmation that names this exact app.
+        confirmations = [n for n in settings_nodes(root) if n.get("enabled")=="true" and
+                         n.get("resource-id","").endswith("/button1") and
+                         setting_text(n).lower() in ("allow","ok","允许","确定")]
+        if confirmations:
+            if len(confirmations)!=1 or "OpenHand" not in text:
+                raise RuntimeError("System confirmation did not unambiguously name OpenHand")
+            if not any(word in lower for word in ("control","accessibility","permission","控制","无障碍","权限")):
+                raise RuntimeError("Unknown system permission prompt; not confirming")
+            tap_node(confirmations[0])
+            root,text = state("02-openhand-allow-confirmed")
+        elif find_accessibility_toggle(root) is None or find_accessibility_toggle(root).get("checked") != "true":
+            raise RuntimeError("No affirmative permission confirmation or enabled toggle visible")
+    time.sleep(2)
+    root,text = state("02-openhand-toggle-after")
+    # Do not synthesize or force permission if Android has refused the service.
+    final_toggle = find_accessibility_toggle(root)
+    if final_toggle is not None and final_toggle.get("checked") != "true":
+        raise RuntimeError("Real Android Settings service toggle remains disabled")
+
 class Recording:
     def __init__(self, name):
         self.name = name
@@ -128,20 +242,30 @@ try:
         if find(root,"tv_acc_status") is None:
             raise RuntimeError("Main activity permission card missing")
         time.sleep(2)
-        # Dedicated synthetic emulator. Operator explicitly grants test permissions via shell.
-        # This is NOT an assertion that a normal user completed manual Android system settings.
-        shell("settings","put","secure","enabled_accessibility_services",SERVICE)
-        shell("settings","put","secure","accessibility_enabled","1")
+        # Dedicated synthetic emulator: accessibility must be granted using the actual
+        # Android Settings UI, not by forcing a secure settings database value.
+        try:
+            enable_accessibility_real_ui()
+        finally:
+            permission_diagnostics("02-accessibility-diagnostics")
+        # Overlay setup remains a documented shell grant on the isolated emulator only.
         shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","allow")
-        time.sleep(3)
-        # Explicit Home/return triggers MainActivity.onResume and refreshes permission badges.
+        time.sleep(2)
         shell("input","keyevent","3")
         app()
-        root, text = state("02-permission-after")
-        for rid in ("tv_acc_status","tv_overlay_status"):
-            badge = find(root,rid)
-            if badge is None or "已开启" not in badge.get("text",""):
-                raise RuntimeError("Actual permission badge not enabled: " + rid)
+        deadline=time.monotonic()+15
+        while True:
+            root,text = state("02-permission-after")
+            acc = find(root,"tv_acc_status")
+            overlay = find(root,"tv_overlay_status")
+            if (acc is not None and "已开启" in acc.get("text","") and
+                overlay is not None and "已开启" in overlay.get("text","")):
+                break
+            if time.monotonic()>=deadline:
+                permission_diagnostics("02-accessibility-not-bound")
+                raise RuntimeError("Android service did not bind or badge remained disabled after real Settings grant")
+            time.sleep(3)
+        permission_diagnostics("02-accessibility-bound")
         time.sleep(2)
         # Keep strict safety enabled; do not enter any API key.
         demo = locate("cb_offline_demo")
