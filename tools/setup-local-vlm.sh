@@ -38,23 +38,81 @@ PY
 # Official Android adb reverse binds the emulator's loopback to host loopback; no cloud API or key.
 adb reverse tcp:11434 tcp:11434
 adb reverse --list | tee "$OUT/adb-reverse.txt"
-adb exec-out screencap -p > "$OUT/vlm-warm-input-real-emulator.png"
+# Two distinct REAL Android screens, both at the actual device resolution.
+# OpenHand v1.0.4 encodes max-width 720 JPEG q65. Benchmark uses that same image
+# size/format when Pillow is available; no downscaling below the app's actual width.
+# This is a benchmark, not an app-generated SoM screenshot or successful phone task.
+adb exec-out screencap -p > "$OUT/vlm-warm-input-real-emulator-1.png"
+cp "$OUT/vlm-warm-input-real-emulator-1.png" "$OUT/vlm-warm-input-real-emulator.png"
+adb shell am start -W -a android.settings.DISPLAY_SETTINGS | tee "$OUT/vlm-warm-screen2-operator-launch.txt"
+sleep 2
+adb exec-out screencap -p > "$OUT/vlm-warm-input-real-emulator-2.png"
+adb shell input keyevent 3
 python - <<'PY'
-import base64,json,time,urllib.request,pathlib,re
+import base64,hashlib,io,json,pathlib,re,struct,time,urllib.request
 out=pathlib.Path('recording-evidence')
-img=base64.b64encode((out/'vlm-warm-input-real-emulator.png').read_bytes()).decode()
-body={"model":"qwen3-vl:2b-instruct","messages":[{"role":"system","content":"You are a visual assistant. Respond with one JSON object only."},{"role":"user","content":[{"type":"text","text":"Look at this Android screenshot. Return one JSON object with action done and a short summary of an observable visual detail."},{"type":"image_url","image_url":{"url":"data:image/png;base64,"+img}}]}],"temperature":0.1,"max_tokens":60}
-for attempt in (1,2):
- t=time.monotonic()
- req=urllib.request.Request('http://127.0.0.1:11434/v1/chat/completions',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
- with urllib.request.urlopen(req,timeout=120 if attempt==1 else 40) as r:
-  response=json.load(r)
+paths=[out/'vlm-warm-input-real-emulator-1.png',out/'vlm-warm-input-real-emulator-2.png']
+hashes=[hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
+assert hashes[0]!=hashes[1],"Actual benchmark screenshots must differ"
+(out/'vlm-warm-screen-hashes.json').write_text(json.dumps(hashes,indent=2))
+# Match actual app's public instruction schema; require the literal done action explicitly.
+source=pathlib.Path('app/src/main/java/com/openhand/agent/core/PromptBuilder.kt').read_text()
+system_match=re.search(r'SYSTEM_PROMPT\s*=\s*"""(.*?)"""',source,re.S)
+assert system_match,"App-compatible system prompt not found"
+system_prompt=system_match.group(1)
+instructions=[
+ '本次仅观察真实安卓截图，报告一个可见细节，不需要点击。必须使用 action 的字面值 done。只返回严格 JSON，格式为 {"action":"done","summary":"简短可见细节"}。',
+ '请观察第二张真实安卓显示设置截图，报告一个实际可读的设置名称。任务到此结束，不得输入 none；仅输出严格 JSON，action 必须是 done，形如 {"action":"done","summary":"可见设置名称"}。'
+]
+results=[]
+for i,p in enumerate(paths,1):
+ raw=p.read_bytes()
+ assert raw.startswith(b"\x89PNG\r\n\x1a\n"),"Real screencap required"
+ original=struct.unpack(">II",raw[16:24])
+ encoded=raw; mime="image/png"; size=original
+ try:
+  from PIL import Image
+  image=Image.open(io.BytesIO(raw)).convert("RGB")
+  # Exact width rule of SomAnnotator: do not enlarge or shrink below 720px.
+  if image.width>720:image=image.resize((720,round(image.height*720/image.width)),Image.Resampling.BILINEAR)
+  buf=io.BytesIO();image.save(buf,format="JPEG",quality=65)
+  encoded=buf.getvalue();mime="image/jpeg";size=image.size
+  (out/f'vlm-warm-input-app-format-{i}.jpg').write_bytes(encoded)
+ except ImportError:
+  assert original[0]<=720,"Pillow unavailable and screenshot exceeds app 720px max width"
+ # Use the real app's model request format (max_tokens 300, low detail). Explicit
+ # short done schema avoids the ambiguous none action from the previous cold sample.
+ body={"model":"qwen3-vl:2b-instruct","messages":[{"role":"system","content":system_prompt},
+       {"role":"user","content":[{"type":"text","text":instructions[i-1]},
+       {"type":"image_url","image_url":{"url":"data:"+mime+";base64,"+base64.b64encode(encoded).decode(),"detail":"low"}}]}],
+       "temperature":0.1,"max_tokens":300}
+ t=time.monotonic();response=None;error=None;content="";valid=False
+ try:
+  req=urllib.request.Request('http://127.0.0.1:11434/v1/chat/completions',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+  with urllib.request.urlopen(req,timeout=120 if i==1 else 45) as r:response=json.load(r)
+  content=response['choices'][0]['message']['content']
+  # Exact single JSON object; no action aliases, wrappers, or prose counted as valid.
+  try:
+   parsed=json.loads(content)
+   valid=isinstance(parsed,dict) and parsed.get("action")=="done" and isinstance(parsed.get("summary"),str) and bool(parsed["summary"].strip())
+  except (ValueError,TypeError):valid=False
+ except Exception as exc:error=type(exc).__name__+": "+str(exc)
  elapsed=time.monotonic()-t
- (out/f'vlm-warm-response-{attempt}.json').write_text(json.dumps(response,ensure_ascii=False,indent=2))
- (out/f'vlm-warm-latency-{attempt}.txt').write_text(f'{elapsed:.3f}s\n')
- content=response['choices'][0]['message']['content']
- m=re.search(r'\{.*\}',content,re.S)
- assert m and json.loads(m.group())['action']=='done',content
- print(f'Actual visual model warm request {attempt}: {elapsed:.3f}s; {content}')
- if attempt==2 and elapsed>35: raise RuntimeError('Warm vision latency exceeds app 45-second read timeout margin; no end-to-end task claimed')
+ (out/f'vlm-warm-latency-{i}.txt').write_text(f'{elapsed:.3f}s\n')
+ if response is not None:(out/f'vlm-warm-response-{i}.json').write_text(json.dumps(response,ensure_ascii=False,indent=2))
+ result={"attempt":i,"actual_screenshot_sha256":hashes[i-1],"source_dimensions":original,"encoded_dimensions":size,
+         "encoded_mime":mime,"elapsed_seconds":elapsed,"valid_done_json":valid,"error":error,
+         "model":response.get("model") if response else None,"usage":response.get("usage") if response else None}
+ results.append(result)
+ (out/'vlm-warm-summary.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+ print(f'Actual visual model benchmark {i}: {elapsed:.3f}s; valid done={valid}; error={error}; {content}')
+ if i==1:
+  # Successful actual HTTP generation warms the model even when its action is
+  # wrong. Preserve cold failure and still perform distinct warm measurement.
+  if response is None:raise RuntimeError('Cold request did not establish a loaded responding model')
+  continue
+ # App read deadline is 45s; keep a 10s margin because real task prompts include
+ # variable UI tree/history and image encoding. Never increase app deadline.
+ if error or not valid or response.get("model")!="qwen3-vl:2b-instruct" or elapsed>35:
+  raise RuntimeError('Warm distinct-image request failed schema or 35s conservative latency gate (app deadline 45s); no end-to-end task claimed')
 PY
