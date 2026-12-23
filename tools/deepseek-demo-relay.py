@@ -12,9 +12,9 @@ if not KEY: raise SystemExit('Missing temporary DEEPSEEK_API_KEY')
 MODEL='deepseek-flash'; ENDPOINT='https://api.deepseek.com/chat/completions'
 OUT=Path('recording-evidence'); OUT.mkdir(exist_ok=True)
 TRACE=OUT/'deepseek-actual-requests.jsonl'
-# Conservative hard cap: 36 calls, each <=10k UTF8 text bytes, one <=1024-token
-# screenshot and 300 output tokens. ~0.88 yuan worst-case at current peak rates.
-MAX_CALLS=36; CALLS=0
+# Conservative hard cap: 30 calls, each <=10k UTF8 text bytes, one <=1024-token
+# screenshot and 300 output tokens. ~0.74 yuan worst-case at current peak rates.
+MAX_CALLS=30; CALLS=0
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
 OPENER=urllib.request.build_opener(NoRedirect())
