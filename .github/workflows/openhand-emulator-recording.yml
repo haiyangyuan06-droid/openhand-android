@@ -1,0 +1,98 @@
+name: OpenHand isolated real APK recording
+
+# Temporary evidence branch only. No signing secrets, releases, publishing or write permission.
+on:
+  push:
+    branches:
+      - recording/openhand-real-apk
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      # This is the actual public v1.0.4 release, not the unreleased v1.0.5 candidate.
+      APK_VERSION: '1.0.4'
+      APK_SHA256: a61323bb4fb45d398339c20ad8878d8d861314d899d4de0dcfd730c39cb26032
+      APK_URL: https://github.com/haiyangyuan06-droid/openhand-android/releases/download/v1.0.4/openhand-v1.0.4-release.apk
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5, Node24
+        with:
+          persist-credentials: false
+      - name: Check KVM and fetch verified release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p recording-evidence
+          {
+            date -u
+            uname -a
+            ls -l /dev/kvm || true
+            grep -m1 -E 'vmx|svm' /proc/cpuinfo || true
+          } > recording-evidence/host.txt
+          test -c /dev/kvm || { echo "Runner has no KVM; cannot produce actual Android recording" | tee recording-evidence/result.txt; exit 1; }
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          curl -fL --retry 3 --max-time 180 "$APK_URL" -o /tmp/openhand.apk
+          echo "$APK_SHA256  /tmp/openhand.apk" | sha256sum -c | tee recording-evidence/apk-sha256.txt
+          printf 'Public signed release %s\nSHA-256 %s\n' "$APK_VERSION" "$APK_SHA256" > recording-evidence/apk-version.txt
+      - name: Install official SDK emulator system image
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          # sdkmanager may close the pipe before yes; tolerate only the producer SIGPIPE, not SDK failure.
+          set +o pipefail
+          yes | sdkmanager --licenses > recording-evidence/sdk-licenses.log 2>&1
+          sdk_status=${PIPESTATUS[1]}
+          set -o pipefail
+          test "$sdk_status" -eq 0
+          sdkmanager "platform-tools" "emulator" "system-images;android-31;google_apis;x86_64" 2>&1 | tee recording-evidence/sdk-install.log
+          printf 'no\n' | avdmanager create avd --force --name openhand_evidence --package "system-images;android-31;google_apis;x86_64" --device pixel_2
+          emulator -accel-check | tee recording-evidence/accel-check.log
+          emulator -avd openhand_evidence -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
+            -camera-back none -camera-front none -memory 2048 -cores 2 -no-metrics > recording-evidence/emulator.log 2>&1 &
+          echo $! > /tmp/openhand-emulator.pid
+          adb wait-for-device
+          timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ] && adb shell pm path com.android.settings >/dev/null 2>&1; do sleep 3; done'
+          adb shell input keyevent 82
+          adb shell wm size 720x1280
+          adb shell wm density 240
+          adb shell settings put system screen_off_timeout 600000
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell getprop ro.build.version.sdk | tee recording-evidence/android-api.txt
+          adb install /tmp/openhand.apk | tee recording-evidence/install.log
+          adb shell dumpsys package com.openhand.agent | grep -E 'versionCode=|versionName=' | tee recording-evidence/installed-version.txt
+          grep -q 'versionName=1.0.4' recording-evidence/installed-version.txt
+      - name: Record real app and verify offline demo outcome
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/record-openhand-emulator.py 2>&1 | tee recording-evidence/interaction.log
+      - name: Collect device evidence and sanitize resource lifecycle
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p recording-evidence
+          adb shell dumpsys activity activities > recording-evidence/activity-dump.txt 2>&1 || true
+          adb logcat -d -t 1000 > recording-evidence/logcat.txt 2>&1 || true
+          for clip in recording-evidence/*.mp4; do
+            [ -f "$clip" ] || continue
+            ffprobe -v error -show_format -show_streams "$clip" > "$clip.ffprobe.txt" || true
+          done
+          adb emu kill || true
+      - name: Upload only actual emulator evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6, Node24
+        if: always()
+        with:
+          name: openhand-real-emulator-v1.0.4
+          path: recording-evidence/
+          if-no-files-found: error
+          retention-days: 7
