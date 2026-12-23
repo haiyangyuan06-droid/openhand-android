@@ -47,8 +47,9 @@ def choose_always():
 # Test a real Android Chrome session on publicly available pages only. No third-party
 # registrations, logins, forms, chats, checkout, purchases, or applications.
 CHROME='com.android.chrome'
-SITES=[('01-shopping','https://m.jd.com/','Find JD wireless mouse below CNY 200. Compare and open detail. No login, chat, cart or payment.','shop'),
-       ('02-jobs','https://talent.baidu.com/jobs/','On Baidu Careers find Beijing AI internship. Open role and read requirements. No login or apply.','jobs')]
+SITES=[('01-taobao','https://m.taobao.com/','Find Taobao wireless mouse under CNY 200. Compare and open detail. Avoid floating toolbar. No login, chat, cart or payment.','taobao'),
+       ('02-jd','https://m.jd.com/','Find JD wireless mouse under CNY 200. Compare and open detail. Avoid floating toolbar. No login, chat, cart or payment.','shop'),
+       ('03-jobs','https://talent.baidu.com/jobs/','On Baidu Careers find Beijing AI internship. Read role requirements. Avoid floating toolbar. No login or apply.','jobs')]
 assert all(len(g)<=200 for _,_,g,_ in SITES)
 
 def node_text(n):return ' '.join(x for x in [n.get('text',''),n.get('content-desc','')] if x).strip()
@@ -58,7 +59,7 @@ def web_state(root):
     text=' | '.join(node_text(n) for n in ns if node_text(n))
     url=next((n.get('text','') for n in ns if n.get('resource-id','').endswith('/url_bar')),'')
     if not url:
-        url=next((n.get('text','') for n in ns if 'jd.com' in n.get('text','') or 'talent.baidu.com' in n.get('text','')),'')
+        url=next((n.get('text','') for n in ns if 'jd.com' in n.get('text','') or 'talent.baidu.com' in n.get('text','') or 'taobao.com' in n.get('text','')),'')
     return ns,text,url
 
 def is_blocked(text,url):
@@ -68,7 +69,7 @@ def launch_site(url,stage):
     out=oh.shell('am','start','-W','-a','android.intent.action.VIEW','-d',shlex.quote(url),'-p',CHROME)
     if 'Error:' in out:raise RuntimeError('Chrome start failed')
     allowed={'Use without an account','Continue without an account','No thanks','Not now','Skip','Not now, thanks','No, thanks','No Thanks'}
-    for attempt in range(14):
+    for attempt in range(22):
         time.sleep(2)
         r=oh.dump(stage+'-browser-'+str(attempt));ns,text,address=web_state(r)
         if is_blocked(text,address):oh.screen(stage+'-blocked');return False,'Site challenge/sign-in/network barrier'
@@ -92,19 +93,21 @@ def launch_site(url,stage):
             if len(matches)==1:
                 print('Operator declined optional Chrome account/onboarding:',node_text(matches[0]),flush=True);oh.tap_node(matches[0]);continue
             oh.screen(stage+'-onboarding-blocker');return False,'Chrome onboarding requires user action; no login or bypass'
-        expected='jd.com' if 'jd.com' in url else 'talent.baidu.com'
+        expected='jd.com' if 'jd.com' in url else ('taobao.com' if 'taobao.com' in url else 'talent.baidu.com')
         # Positive content check: do not spend model tokens on blank/network error pages.
-        if expected in address and len(text)>100 and any(t in text for t in ('京东','JD','招聘','百度','Baidu','搜索','Search','实习')):
+        if expected in address and len(text)>100 and any(t in text for t in ('京东','JD','招聘','百度','Baidu','淘宝','Taobao','搜索','Search','实习')):
             oh.screen(stage+'-browser-ready');print('Verified actual website preflight URL:',address,flush=True);return True,address
     oh.screen(stage+'-not-ready');return False,'No confirmed readable public website content'
 
 def verify_page(root,kind):
     ns,text,url=web_state(root)
     if not ns or is_blocked(text,url):return None
-    if kind=='shop':
+    if kind in ('shop','taobao'):
         # A genuine product detail, mouse title, and visible current numeric price.
-        if not re.search(r'(?:item\.m\.jd\.com|item\.jd\.com|wqs\.jd\.com/.*(?:item|product))',url,re.I):return None
-        if not re.search(r'鼠标|mouse',text,re.I):return None
+        if kind=='taobao':
+            if not re.search(r'(?:item\.taobao\.com/item|h5\.m\.taobao\.com/awp/core/detail|detail\.tmall\.com/item)',url,re.I):return None
+        elif not re.search(r'(?:item\.m\.jd\.com|item\.jd\.com|wqs\.jd\.com/.*(?:item|product))',url,re.I):return None
+        if not re.search(r'鼠标|mouse',text,re.I) or not re.search(r'无线|wireless|蓝牙|Bluetooth',text,re.I):return None
         prices=[]
         for n in ns:
             t=node_text(n)
@@ -152,6 +155,28 @@ def trace_entries():
     p=OUT/'deepseek-actual-requests.jsonl'
     return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
+def reposition_hud(root,stage):
+    # Real user-facing drag, never hide or disable emergency stop. The overlay
+    # covered JD's search bar in the previous actual run. Move to lower middle
+    # before resuming, verify the buttons remain visible and clickable.
+    hud=oh.find(root,'hud_status_text')
+    stop=oh.find(root,'hud_btn_stop')
+    resume=oh.find(root,'hud_btn_resume')
+    if hud is None or stop is None or resume is None:raise RuntimeError('HUD controls unavailable')
+    x,y=oh.coords(hud)
+    if y<700:
+        oh.shell('input','swipe',str(x),str(y),str(x),'850','600')
+        time.sleep(.5)
+        root=oh.dump(stage+'-hud-repositioned')
+        hud=oh.find(root,'hud_status_text');stop=oh.find(root,'hud_btn_stop');resume=oh.find(root,'hud_btn_resume')
+    if hud is None or stop is None or resume is None:raise RuntimeError('HUD missing after drag')
+    _,new_y=oh.coords(hud)
+    if not 700<=new_y<=1050 or stop.get('enabled')!='true' or resume.get('enabled')!='true':
+        raise RuntimeError('HUD drag not verified, or emergency stop unavailable')
+    oh.screen(stage+'-hud-repositioned')
+    print('Operator moved visible HUD clear of search, stop still enabled.',flush=True)
+    return resume
+
 def case(name,url,goal,kind):
     result={'case':name,'goal':goal,'initial_url':url,'model':MODEL,'kind':kind,'target_result':None,'terminal':None,'verified_success':False,'operator_opened_initial_website':False,'markers':[]}
     if not oh.shell('pm','path',CHROME,check=False).startswith('package:'): result['terminal']='stock Chrome missing';return result
@@ -191,7 +216,9 @@ def case(name,url,goal,kind):
                         if not ok:result['terminal']='initial public site unavailable';break
                         r=oh.dump(name+'-initial-page');resume=oh.find(r,'hud_btn_resume')
                         if resume is None or resume.get('enabled')!='true':result['terminal']='no verified Resume on public page';break
-                        oh.tap_node(resume);mark('model_resumed')
+                        try:resume=reposition_hud(r,name+'-initial-page')
+                        except RuntimeError as e:result['terminal']='HUD setup failed: '+str(e);break
+                        mark('operator_repositioned_hud');oh.tap_node(resume);mark('model_resumed')
                     else:result['terminal']='safety pause, not overridden';mark('safety_pause');break
                 elif 'COMPLETED' in st or '已完成 ·' in st:result['terminal']='application completed';mark('app_completed');time.sleep(1);break
                 elif any(t in st for t in ('ERROR','STOPPED','出错 ·','已停止 ·')):result['terminal']='application error or stopped';mark('app_stopped');break
