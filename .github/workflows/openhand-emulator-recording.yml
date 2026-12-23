@@ -1,10 +1,10 @@
-name: OpenHand isolated real local VLM task
+name: OpenHand isolated DeepSeek visual task suite
 
 # Temporary evidence branch only. No signing secrets, releases, publishing or write permission.
 on:
   push:
     branches:
-      - recording/openhand-vlm-task
+      - recording/openhand-kimi-demo
   workflow_dispatch:
 
 permissions:
@@ -13,6 +13,7 @@ permissions:
 jobs:
   record:
     runs-on: ubuntu-latest
+    environment: openhand-kimi-demo
     timeout-minutes: 50
     env:
       # This is the actual public v1.0.4 release, not the unreleased v1.0.5 candidate.
@@ -243,23 +244,26 @@ jobs:
           [ -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ] || packages+=("build-tools;35.0.0")
           if [ "${#packages[@]}" -gt 0 ]; then timeout 600 sdkmanager "${packages[@]}"; fi
           bash tools/build-evidence-inspector.sh 2>&1 | tee recording-evidence/inspector-build.log
-      - name: Provision and benchmark pinned true local vision model
+      - name: Actual model task suite using temporary secret (never in APK)
         shell: bash
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
           set -euo pipefail
-          bash tools/setup-local-vlm.sh 2>&1 | tee recording-evidence/vlm-provision.log
-      - name: Perform and independently verify actual calculator or timer task
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tools/record-openhand-vlm.py 2>&1 | tee recording-evidence/vlm-task-interaction.log
+          test -n "$DEEPSEEK_API_KEY" || { echo 'Missing temporary DeepSeek environment secret'; exit 1; }
+          python3 tools/deepseek-demo-relay.py > recording-evidence/deepseek-relay.log 2>&1 &
+          relay_pid=$!
+          trap 'kill "$relay_pid" 2>/dev/null || true; adb reverse --remove tcp:11434 || true' EXIT
+          unset DEEPSEEK_API_KEY
+          adb reverse tcp:11434 tcp:11434
+          # Child test harness never receives the provider key.
+          python3 tools/record-openhand-deepseek.py 2>&1 | tee recording-evidence/deepseek-task-interaction.log
       - name: Collect device evidence and sanitize resource lifecycle
         if: always()
         shell: bash
         run: |
           mkdir -p recording-evidence
           timeout 15 adb shell dumpsys activity activities > recording-evidence/activity-dump.txt 2>&1 || true
-          timeout 15 adb logcat -d -t 1000 > recording-evidence/logcat.txt 2>&1 || true
           for clip in recording-evidence/*.mp4; do
             [ -f "$clip" ] || continue
             ffprobe -v error -show_format -show_streams "$clip" > "$clip.ffprobe.txt" || true
@@ -274,7 +278,7 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6, Node24
         if: always()
         with:
-          name: openhand-real-vlm-task-v1.0.4
+          name: openhand-deepseek-task-suite-v1.0.4
           path: recording-evidence/
           if-no-files-found: error
           retention-days: 7
