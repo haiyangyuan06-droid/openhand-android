@@ -56,6 +56,10 @@ jobs:
             echo "::error::Emulator setup failed (exit $code); see emulator log and device status"
             if [ -f recording-evidence/emulator.log ]; then tail -n 170 recording-evidence/emulator.log; fi
             if [ -f recording-evidence/runtime-ldd-after.log ]; then grep "not found" recording-evidence/runtime-ldd-after.log || true; fi
+            if [ -f recording-evidence/avd-environment.log ]; then cat recording-evidence/avd-environment.log; fi
+            if [ -f recording-evidence/avd-files.log ]; then cat recording-evidence/avd-files.log; fi
+            if [ -f recording-evidence/avd-create.log ]; then tail -n 60 recording-evidence/avd-create.log; fi
+            if [ -f recording-evidence/avd-list.log ]; then cat recording-evidence/avd-list.log; fi
             timeout 10 adb devices -l || true
             if [ -f /tmp/openhand-emulator.pid ]; then
               ps -p "$(cat /tmp/openhand-emulator.pid)" -o pid,etime,stat,args || true
@@ -131,7 +135,39 @@ jobs:
           fi
           emulator -version | tee recording-evidence/emulator-version.log
           adb version | tee recording-evidence/adb-version.log
-          printf 'no\n' | avdmanager create avd --force --name openhand_evidence --package "system-images;android-31;google_apis;x86_64" --device pixel_2
+          # Keep older Java SDK tools and modern emulator lookup on the same private,
+          # writable preferences root. ANDROID_SDK_HOME is the parent of .android,
+          # while ANDROID_USER_HOME and ANDROID_EMULATOR_HOME are .android itself.
+          export ANDROID_SDK_HOME="$RUNNER_TEMP/openhand-android-home"
+          export ANDROID_USER_HOME="$ANDROID_SDK_HOME/.android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          test -w "$ANDROID_AVD_HOME"
+          {
+            printf 'ANDROID_SDK_HOME=%s\n' "$ANDROID_SDK_HOME"
+            printf 'ANDROID_USER_HOME=%s\n' "$ANDROID_USER_HOME"
+            printf 'ANDROID_EMULATOR_HOME=%s\n' "$ANDROID_EMULATOR_HOME"
+            printf 'ANDROID_AVD_HOME=%s\n' "$ANDROID_AVD_HOME"
+          } | tee recording-evidence/avd-environment.log >> "$GITHUB_ENV"
+          # Explicit path and Java user.home handle a legacy avdmanager that ignores
+          # ANDROID_USER_HOME. Never create a pretend INI on failure.
+          avd_path="$ANDROID_AVD_HOME/openhand_evidence.avd"
+          printf 'no\n' | env JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Duser.home=$ANDROID_SDK_HOME" \
+            timeout 90 avdmanager create avd --force --name openhand_evidence \
+            --package "system-images;android-31;google_apis;x86_64" --device pixel_2 \
+            --path "$avd_path" 2>&1 | tee recording-evidence/avd-create.log
+          find "$ANDROID_USER_HOME" -maxdepth 2 -type f -name '*.ini' -print | tee recording-evidence/avd-files.log
+          ini="$ANDROID_AVD_HOME/openhand_evidence.ini"
+          test -s "$ini"
+          test -s "$avd_path/config.ini"
+          cat "$ini" | tee recording-evidence/avd-root.ini
+          cat "$avd_path/config.ini" > recording-evidence/avd-config.ini
+          recorded_path="$(sed -n 's/^path=//p' "$ini" | tr -d '\r' | head -n 1)"
+          test -n "$recorded_path"
+          test "$(realpath "$recorded_path")" = "$(realpath "$avd_path")"
+          timeout 30 emulator -list-avds | tee recording-evidence/avd-list.log
+          grep -Fx 'openhand_evidence' recording-evidence/avd-list.log
           emulator -accel-check | tee recording-evidence/accel-check.log
           timeout 15 adb start-server
           # Current Android Emulator supports direct SwiftShader. swiftshader_indirect
