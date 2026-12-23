@@ -17,6 +17,7 @@ import com.openhand.agent.core.ActionExecutor
 import com.openhand.agent.core.AgentAction
 import com.openhand.agent.core.Bounds
 import com.openhand.agent.core.ExecutionResult
+import com.openhand.agent.core.SafetyCategory
 import com.openhand.agent.core.SafetyGuard
 import com.openhand.agent.core.ScreenCapturer
 import com.openhand.agent.core.ScreenSnapshot
@@ -25,15 +26,19 @@ import com.openhand.agent.core.UiElement
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 import kotlin.random.Random
 
 /**
- * Root-free Android AccessibilityService acting as both Eyes and Hands of OpenHand.
+ * Root-free Android AccessibilityService acting as both Eyes and Hands of OpenHand (v1.0.4).
  *
- * Security design:
- * - Decouples full-tree safety scanning (up to 400 nodes, depth 35) from LLM prompt pruning (60 nodes).
- * - Fails closed when takeScreenshot() returns an error or null (common on OEM FLAG_SECURE pages).
- * - Detects opaque WebView / SurfaceView / FlutterView containers and partial screen blackouts.
+ * Hardening:
+ * - Reads `node.hintText` into UiElement & full-tree SafetyGuard scanning.
+ * - Preserves `currentActivity` across transient Dialog/Popup/IME/Toast/Snackbar windows.
+ * - Strict `performInputText`: requires explicit target elementId, locates live node matching target,
+ *   checks tap/focus success, re-verifies package & non-password state before ACTION_SET_TEXT & ACTION_IME_ENTER.
+ * - Passes resolved launcher label into secondary `isProtectedAppLaunch` check.
+ * - Uses leak-free `AgentRuntime.setHudOverlayVisible(...)` StateFlow instead of static Service reference.
  */
 class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, ActionExecutor {
 
@@ -79,6 +84,10 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             cls == "android.app.Dialog" ||
             cls == "android.app.AlertDialog" ||
             cls == "androidx.appcompat.app.AlertDialog" ||
+            cls.endsWith("Dialog") ||
+            cls.contains("Popup") ||
+            cls.contains("Toast") ||
+            cls.contains("Snackbar") ||
             cls.startsWith("com.google.android.material.bottomsheet.")
     }
 
@@ -132,12 +141,11 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         var captureFailed = false
 
         if (includeScreenshot) {
-            FloatingHudService.setOverlayVisible(false)
+            AgentRuntime.setHudOverlayVisible(false)
             delay(80L)
             try {
                 val bmp = captureRawBitmap()
                 if (bmp == null) {
-                    // Fail-closed: OEM devices often fail takeScreenshot on FLAG_SECURE payment/password screens
                     captureFailed = true
                 } else {
                     val blackout = SomAnnotator.detectSecureBlackout(bmp)
@@ -153,7 +161,7 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
                     bmp.recycle()
                 }
             } finally {
-                FloatingHudService.setOverlayVisible(true)
+                AgentRuntime.setHudOverlayVisible(true)
             }
         }
 
@@ -206,10 +214,7 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
                 }
             }
 
-            is AgentAction.InputText -> {
-                val ok = performInputText(action, snapshot, humanize)
-                ExecutionResult(ok, if (ok) "已输入「${SafetyGuard.redactSensitiveText(action.text)}」" else "未能定位输入框，输入失败")
-            }
+            is AgentAction.InputText -> performInputText(action, snapshot, humanize)
 
             is AgentAction.Scroll -> {
                 val ok = dispatchScroll(action.direction, snapshot.width, snapshot.height, humanize)
@@ -236,11 +241,6 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         }
     }
 
-    /**
-     * Walks up to MAX_SAFETY_SCAN_NODES (400) for safety signals, sensitive bounds,
-     * PII image redaction bounds, and custom 0-9 keypad detection while keeping LLM prompt
-     * elements capped at MAX_PROMPT_ELEMENTS (60).
-     */
     private fun scanTree(
         node: AccessibilityNodeInfo,
         ctx: TreeScanContext,
@@ -257,10 +257,12 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
 
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val hintText = node.hintText?.toString()?.trim().orEmpty()
         val resId = node.viewIdResourceName.orEmpty()
         val cls = node.className?.toString().orEmpty()
         val isPassword = node.isPassword
         val clickable = node.isClickable
+        val editable = node.isEditable
 
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -271,50 +273,40 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             rect.bottom.coerceIn(0, screenH)
         )
 
-        // Detect opaque WebView / SurfaceView / Flutter containers
         val clsLow = cls.lowercase()
         if (clsLow.contains("webview") || clsLow.contains("surfaceview") || clsLow.contains("flutterview")) {
             ctx.hasOpaqueWebOrSurface = true
         }
 
-        // Full-tree custom 0-9 numeric keypad tracking (eliminates 60-node keypad blind spot)
         if (clickable && text.length == 1 && text[0] in '0'..'9') {
             ctx.keypadDigits.add(text[0])
         }
-        val probe = "$text $desc ${resId.substringAfterLast('/')} ${cls.substringAfterLast('.')}".lowercase()
+        val probe = "$text $desc $hintText ${resId.substringAfterLast('/')} ${cls.substringAfterLast('.')}".lowercase()
         if (!ctx.hasSecurityKeypadCue && probe.isNotBlank()) {
             if (SafetyGuard.SECURITY_KEYPAD_CUES.any { SafetyGuard.matchesKeyword(probe, it) }) {
                 ctx.hasSecurityKeypadCue = true
             }
         }
 
-        // Full-tree PII bounds collection for image pixel redaction
         if (bounds.isValid && (isPassword || SafetyGuard.containsSensitivePii(text) || SafetyGuard.containsSensitivePii(desc))) {
             ctx.piiBounds.add(bounds)
         }
 
-        // Full-tree safety scan + sensitive geometric regions (never truncated at 60 elements!)
-        if (isPassword) {
-            val sig = "password:${resId.ifBlank { "node_${ctx.visitedNodes}" }}"
-            ctx.sensitiveSignals.add(sig)
-            if (bounds.isValid) {
-                ctx.sensitiveBounds.add(
-                    com.openhand.agent.core.SensitiveRegion(
-                        label = text.ifBlank { desc.ifBlank { "密码框" } },
-                        category = com.openhand.agent.core.SafetyCategory.PASSWORD_FIELD,
-                        bounds = bounds
-                    )
-                )
-            }
-        }
-
-        val hits = SafetyGuard.classifyNodeSignals(probe, editable = node.isEditable)
+        val hits = SafetyGuard.classifyNodeSignals(
+            text = text,
+            contentDesc = desc,
+            hintText = hintText,
+            resourceId = resId,
+            className = cls,
+            editable = editable,
+            isPassword = isPassword
+        )
         for ((cat, sig) in hits) {
             ctx.sensitiveSignals.add(sig)
             if (bounds.isValid) {
                 ctx.sensitiveBounds.add(
                     com.openhand.agent.core.SensitiveRegion(
-                        label = text.ifBlank { desc.ifBlank { sig } },
+                        label = text.ifBlank { desc.ifBlank { hintText.ifBlank { sig } } },
                         category = cat,
                         bounds = bounds
                     )
@@ -322,18 +314,15 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
             }
         }
 
-        // Collect interactive/visible elements for LLM prompt (capped at 60)
         if (ctx.elements.size < MAX_PROMPT_ELEMENTS) {
-            val editable = node.isEditable
             val scrollable = node.isScrollable
-
             val isMeaningful = bounds.isValid &&
                 bounds.width >= 10 &&
                 bounds.height >= 10 &&
-                (clickable || editable || isPassword || text.isNotBlank() || desc.isNotBlank())
+                (clickable || editable || isPassword || text.isNotBlank() || desc.isNotBlank() || hintText.isNotBlank())
 
             if (isMeaningful) {
-                val dedupKey = "${bounds.left / 8},${bounds.top / 8},${bounds.right / 8},${bounds.bottom / 8}|$text|$desc|$isPassword"
+                val dedupKey = "${bounds.left / 8},${bounds.top / 8},${bounds.right / 8},${bounds.bottom / 8}|$text|$desc|$hintText|$isPassword"
                 if (ctx.seenKeys.add(dedupKey)) {
                     ctx.elements.add(
                         UiElement(
@@ -347,7 +336,8 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
                             editable = editable,
                             scrollable = scrollable,
                             isPassword = isPassword,
-                            checked = node.isChecked
+                            checked = node.isChecked,
+                            hintText = hintText
                         )
                     )
                 }
@@ -453,50 +443,126 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
         return withTimeoutOrNull(2500L) { deferred.await() } ?: false
     }
 
+    private fun findMatchingLiveEditable(
+        node: AccessibilityNodeInfo,
+        target: UiElement,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        if (depth > 35 || !node.isVisibleToUser) return null
+        if (node.isEditable && !node.isPassword) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            val idMatch = target.resourceId.isNotBlank() && node.viewIdResourceName == target.resourceId
+            val dist = abs(r.centerX() - target.bounds.centerX) + abs(r.centerY() - target.bounds.centerY)
+            val hintMatch = target.hintText.isNotBlank() && node.hintText?.toString()?.trim() == target.hintText.trim()
+            if ((idMatch && dist <= 48) || (hintMatch && dist <= 48) || dist <= 24) {
+                return node
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val hit = findMatchingLiveEditable(child, target, depth + 1)
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    private fun isLiveNodeSafeForInput(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword || !node.isEditable) return false
+        val signals = SafetyGuard.classifyNodeSignals(
+            text = node.text?.toString().orEmpty(),
+            contentDesc = node.contentDescription?.toString().orEmpty(),
+            hintText = node.hintText?.toString().orEmpty(),
+            resourceId = node.viewIdResourceName.orEmpty(),
+            className = node.className?.toString().orEmpty(),
+            editable = true,
+            isPassword = node.isPassword
+        )
+        return signals.none { it.first == SafetyCategory.PASSWORD_FIELD }
+    }
+
     private suspend fun performInputText(
         action: AgentAction.InputText,
         snapshot: ScreenSnapshot,
         humanize: Boolean
-    ): Boolean {
-        val targetEl = snapshot.findElement(action.elementId)
-            ?: snapshot.elements.firstOrNull { it.editable && !it.isPassword }
-
-        if (targetEl != null) {
-            dispatchTap(targetEl.bounds.centerX, targetEl.bounds.centerY, longPress = false, humanize = humanize)
-            delay(250L)
+    ): ExecutionResult {
+        val targetId = action.elementId
+            ?: return ExecutionResult(false, "安全中止：输入动作缺少明确目标控件编号")
+        val targetEl = snapshot.findElement(targetId)
+            ?: return ExecutionResult(false, "安全中止：目标控件 [#$targetId] 不存在")
+        if (targetEl.isPassword) {
+            return ExecutionResult(false, "安全中止：拒绝向密码框写入文本")
+        }
+        val stage2 = SafetyGuard.inspectAction(action, snapshot)
+        if (stage2.blocked) {
+            return ExecutionResult(false, stage2.reason)
         }
 
-        val root = rootInActiveWindow ?: return false
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: findFirstEditable(root)
-            ?: return false
+        val rootBefore = rootInActiveWindow
+            ?: return ExecutionResult(false, "无法读取当前窗口，已中止输入")
+        val beforePkg = rootBefore.packageName?.toString().orEmpty()
+        if (snapshot.packageName.isNotBlank() && beforePkg.isNotBlank() && beforePkg != snapshot.packageName) {
+            return ExecutionResult(false, "安全中止：输入前前台应用已切换（${snapshot.packageName} -> $beforePkg）")
+        }
 
-        if (focused.isPassword) return false
-        val focusedProbe = "${focused.text ?: ""} ${focused.contentDescription ?: ""} ${focused.viewIdResourceName ?: ""}"
-        if (SafetyGuard.classifyNodeSignals(focusedProbe, editable = true).any { it.first == com.openhand.agent.core.SafetyCategory.PASSWORD_FIELD }) {
-            return false
+        val liveTarget = findMatchingLiveEditable(rootBefore, targetEl)
+            ?: return ExecutionResult(false, "安全中止：实时界面中未找到与 [#$targetId] 一致的可编辑输入框")
+        if (!isLiveNodeSafeForInput(liveTarget)) {
+            return ExecutionResult(false, "安全中止：实时目标控件已变为密码/敏感输入框")
+        }
+
+        // Focus/tap target AND verify focus succeeded before calling ACTION_SET_TEXT
+        val focusedDirectly = liveTarget.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (!focusedDirectly) {
+            val tapped = dispatchTap(targetEl.bounds.centerX, targetEl.bounds.centerY, longPress = false, humanize = humanize)
+            if (!tapped) {
+                return ExecutionResult(false, "安全中止：无法聚焦目标输入框，已拒绝盲输")
+            }
+            delay(220L)
+        }
+
+        val rootWrite = rootInActiveWindow
+            ?: return ExecutionResult(false, "聚焦后窗口失联，已中止输入")
+        val writePkg = rootWrite.packageName?.toString().orEmpty()
+        if (snapshot.packageName.isNotBlank() && writePkg.isNotBlank() && writePkg != snapshot.packageName) {
+            return ExecutionResult(false, "安全中止：聚焦后前台应用突变（${snapshot.packageName} -> $writePkg）")
+        }
+        val writeNode = findMatchingLiveEditable(rootWrite, targetEl)
+            ?: return ExecutionResult(false, "安全中止：聚焦后目标输入框失联，拒绝写入其他控件")
+        if (!isLiveNodeSafeForInput(writeNode)) {
+            return ExecutionResult(false, "安全中止：写入前检测到密码/敏感字段")
         }
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, action.text)
         }
-        val setOk = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val setOk = writeNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!setOk) {
+            return ExecutionResult(false, "目标控件拒绝写入文本，已中止")
+        }
 
-        if (setOk && action.submit) {
+        if (action.submit) {
             delay(180L)
-            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            val freshSnap = capture(includeScreenshot = false)
+            if (snapshot.packageName.isNotBlank() && freshSnap.packageName.isNotBlank() && freshSnap.packageName != snapshot.packageName) {
+                return ExecutionResult(false, "已写入但提交前前台应用变化，已取消自动提交")
+            }
+            val cfg = AgentRuntime.loadConfig(this)
+            val freshSafety = SafetyGuard.inspectScreen(freshSnap, cfg.strictSafetyMode, cfg.protectWeChatCompletely)
+            if (freshSafety.blocked) {
+                return ExecutionResult(false, "已写入但提交前触发安全拦截（${freshSafety.category.name}），已取消自动提交")
+            }
+            val submitRoot = rootInActiveWindow
+                ?: return ExecutionResult(false, "已写入但提交前窗口失联，已取消自动提交")
+            val submitNode = findMatchingLiveEditable(submitRoot, targetEl)
+                ?: return ExecutionResult(false, "已写入但提交前目标输入框失联，已取消自动提交")
+            if (!isLiveNodeSafeForInput(submitNode)) {
+                return ExecutionResult(false, "已写入但提交前检测到敏感字段，已取消自动提交")
+            }
+            submitNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
-        return setOk
-    }
 
-    private fun findFirstEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isEditable && !node.isPassword && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findFirstEditable(child)
-            if (found != null) return found
-        }
-        return null
+        return ExecutionResult(true, "已输入「${SafetyGuard.redactSensitiveText(action.text)}」")
     }
 
     private fun launchApp(pkgHint: String, appNameHint: String): ExecutionResult {
@@ -508,23 +574,33 @@ class OpenHandAccessibilityService : AccessibilityService(), ScreenCapturer, Act
 
         val pm = packageManager
         var resolvedPkg = pkgHint.takeIf { it.isNotBlank() && pm.getLaunchIntentForPackage(it) != null }
+        var resolvedLabel = appNameHint
 
         if (resolvedPkg == null && appNameHint.isNotBlank()) {
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val apps = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
             val targetLower = appNameHint.trim().lowercase()
             val match = apps.firstOrNull { info ->
-                val label = info.loadLabel(pm).toString().lowercase()
-                label == targetLower || label.contains(targetLower) || info.activityInfo.packageName.lowercase().contains(targetLower)
+                val label = info.loadLabel(pm).toString()
+                val labelLow = label.lowercase()
+                labelLow == targetLower || labelLow.contains(targetLower) || info.activityInfo.packageName.lowercase().contains(targetLower)
             }
             resolvedPkg = match?.activityInfo?.packageName
+            if (match != null) {
+                resolvedLabel = match.loadLabel(pm).toString()
+            }
+        } else if (resolvedPkg != null) {
+            runCatching {
+                val appInfo = pm.getApplicationInfo(resolvedPkg, 0)
+                resolvedLabel = pm.getApplicationLabel(appInfo).toString()
+            }
         }
 
         if (resolvedPkg == null) {
             return ExecutionResult(false, "未找到应用「${appNameHint.ifBlank { pkgHint }}」")
         }
 
-        val resolvedVerdict = SafetyGuard.isProtectedAppLaunch(resolvedPkg, appNameHint, cfg.protectWeChatCompletely)
+        val resolvedVerdict = SafetyGuard.isProtectedAppLaunch(resolvedPkg, resolvedLabel, cfg.protectWeChatCompletely)
         if (resolvedVerdict.blocked) {
             return ExecutionResult(false, resolvedVerdict.reason)
         }

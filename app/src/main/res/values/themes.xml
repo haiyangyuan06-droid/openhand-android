@@ -5,6 +5,7 @@
         <item name="colorPrimaryVariant">@color/ink_primary</item>
         <item name="colorOnPrimary">#FFFFFF</item>
         <item name="android:statusBarColor">@color/bg_paper</item>
+        <item name="android:windowBackground">@color/bg_paper</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

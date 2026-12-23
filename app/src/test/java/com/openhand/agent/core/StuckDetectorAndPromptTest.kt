@@ -138,4 +138,12 @@ class StuckDetectorAndPromptTest {
         assertFalse(prompt.contains("110101199001011234"))
         assertTrue(prompt.contains("138****5678"))
     }
+
+    @Test
+    fun redactsBankCardStraddlingFortyEightCodePointsBoundary() {
+        val label = "备注：" + "普通描述文字".repeat(6) + "卡号6222021001123456789"
+        val snap = makeSnap(labels = listOf(label))
+        val prompt = PromptBuilder.buildUserPrompt("核对备注", snap, emptyList(), 1, 5, null, false)
+        assertFalse("Partial raw card digits leaked before redaction: $prompt", prompt.contains("62220210"))
+    }
 }

@@ -31,7 +31,8 @@ class OpenAiCompatibleClient(
     private val baseUrl: String,
     private val apiKey: String,
     private val model: String,
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val boundKeyOrigin: String = ""
 ) : VisionLlmClient {
 
     companion object {
@@ -49,11 +50,16 @@ class OpenAiCompatibleClient(
         userPrompt: String,
         screenshotBase64: String?
     ): String = withContext(Dispatchers.IO) {
-        val cleanBase = baseUrl.trimEnd('/')
-        if (cleanBase.startsWith("http://", ignoreCase = true) && !isLoopbackUrl(cleanBase)) {
-            throw NonRetryableHttpException("安全限制：仅本机回环（localhost / 127.0.0.1）允许明文 HTTP，公网及局域网地址必须使用 HTTPS")
+        val ep = EndpointPolicy.parseEndpoint(baseUrl).getOrElse { err ->
+            throw NonRetryableHttpException("接口地址安全校验未通过（仅支持合法 HTTPS 或本机回环地址）：${SecretRedactor.scrub(err.message.orEmpty(), apiKey)}")
         }
-        val endpoint = "$cleanBase/chat/completions"
+        if (!ep.isTransportAllowed) {
+            throw NonRetryableHttpException("安全限制：仅本机回环（localhost / 127.0.0.1）允许明文 HTTP，公网及局域网地址必须使用 HTTPS（${ep.originKey}）")
+        }
+        if (apiKey.isNotBlank() && boundKeyOrigin.isNotBlank() && ep.originKey != boundKeyOrigin) {
+            throw NonRetryableHttpException("安全拦截：当前密钥绑定的服务商源为 $boundKeyOrigin，拒绝跨源发送至 ${ep.originKey}")
+        }
+        val endpoint = "${ep.cleanBaseUrl}/chat/completions"
         val bodyJson = buildRequestPayload(systemPrompt, userPrompt, screenshotBase64)
 
         val requestBuilder = Request.Builder()
@@ -73,7 +79,7 @@ class OpenAiCompatibleClient(
                 httpClient.newCall(requestBuilder.build()).execute().use { resp ->
                     val respBody = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        val msg = extractErrorMessage(respBody, resp.code)
+                        val msg = SecretRedactor.scrub(extractErrorMessage(respBody, resp.code), apiKey)
                         if (resp.code in 500..599 && attempt == 1) {
                             lastError = IOException(msg)
                             shouldRetry = true
@@ -88,23 +94,15 @@ class OpenAiCompatibleClient(
             } catch (e: NonRetryableHttpException) {
                 throw e
             } catch (e: IOException) {
-                lastError = e
-                if (attempt == 2) throw e
+                val safeMsg = SecretRedactor.scrub(e.message ?: e::class.simpleName.orEmpty(), apiKey)
+                lastError = IOException(safeMsg)
+                if (attempt == 2) throw lastError!!
             }
         }
         throw lastError ?: IOException("大模型请求失败")
     }
 
-    private class NonRetryableHttpException(message: String) : IOException(message)
-
-    /** Matches Android network_security_config.xml: plaintext HTTP is allowed ONLY for strict loopback hosts without userinfo. */
-    private fun isLoopbackUrl(url: String): Boolean {
-        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
-        if (uri.scheme?.equals("http", ignoreCase = true) != true) return false
-        if (uri.rawUserInfo != null || uri.rawAuthority.orEmpty().contains('@')) return false
-        val host = uri.host?.lowercase() ?: return false
-        return host == "localhost" || host == "127.0.0.1"
-    }
+    internal class NonRetryableHttpException(message: String) : IOException(message)
 
     internal fun buildRequestPayload(
         systemPrompt: String,

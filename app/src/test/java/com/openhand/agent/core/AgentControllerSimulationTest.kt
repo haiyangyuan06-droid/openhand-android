@@ -670,4 +670,206 @@ class AgentControllerSimulationTest {
         controller.startTask("测试", baseConfig.copy(baseUrl = "https://127.0.0.1@evil.com/v1", apiKey = ""))
         assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
     }
+
+    @Test
+    fun rejectsSpoofedTenDotDomainAndMismatchedBoundKeyOrigin() = runTest {
+        val controller = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean) = error("should not capture")
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot) = error("should not exec")
+            },
+            llmFactory = { OfflineDemoLlmClient() },
+            scope = this,
+            delayFn = {}
+        )
+
+        assertFalse(controller.isSelfHostedEndpoint("https://10.evil.com/v1"))
+        controller.startTask("测试", baseConfig.copy(baseUrl = "https://10.evil.com/v1", apiKey = ""))
+        assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
+
+        controller.startTask(
+            "测试跨源",
+            baseConfig.copy(
+                baseUrl = "https://api.openai.com/v1",
+                apiKey = "sk-qwen-key",
+                boundKeyOrigin = "https://dashscope.aliyuncs.com:443"
+            )
+        )
+        assertEquals(AgentRunStatus.ERROR, controller.state.value.status)
+        assertTrue(controller.state.value.statusMessage.contains("绑定源"))
+    }
+
+    @Test
+    fun twelveCombinationVisionModeMatrixWithTwoPhaseSmartCapture() = runTest {
+        val nodes = (1..6).map { el(it, "模拟课程笔记$it") }
+        for (mode in listOf(VisionMode.TEXT_ONLY, VisionMode.SMART, VisionMode.ALWAYS)) {
+            for (size in listOf(2, 6)) {
+                for (trunc in listOf(false, true)) {
+                    var everCapturedImage = false
+                    var modelCalls = 0
+                    var modelSawImage = false
+                    val ctrl = AgentController(
+                        capturer = object : ScreenCapturer {
+                            override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
+                                if (includeScreenshot) everCapturedImage = true
+                                return ScreenSnapshot(
+                                    "org.example.notes",
+                                    "Notes",
+                                    1080,
+                                    2400,
+                                    nodes.take(size),
+                                    screenshotBase64 = if (includeScreenshot) "dummy-image" else null,
+                                    treeScanTruncated = trunc
+                                )
+                            }
+                        },
+                        executor = object : ActionExecutor {
+                            override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot) = ExecutionResult(true, "dummy")
+                        },
+                        llmFactory = {
+                            object : VisionLlmClient {
+                                override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                                    modelCalls++
+                                    modelSawImage = screenshotBase64 != null
+                                    return """{"action":"finish","message":"模拟流程完成"}"""
+                                }
+                            }
+                        },
+                        scope = this,
+                        delayFn = {}
+                    )
+                    ctrl.startTask(
+                        "读取六项学习笔记",
+                        AgentConfig(
+                            baseUrl = "https://mock.invalid/v1",
+                            apiKey = "dummy",
+                            model = "mock",
+                            visionMode = mode,
+                            strictSafetyMode = false,
+                            maxSteps = 1,
+                            stepDelayMs = 0L
+                        )
+                    )
+                    advanceUntilIdle()
+                    val rec = ctrl.state.value.history.single()
+                    val tag = "$mode nodes=$size trunc=$trunc"
+                    when {
+                        mode == VisionMode.TEXT_ONLY -> {
+                            assertFalse(tag, everCapturedImage)
+                            assertFalse(tag, rec.capturedScreenshotLocally)
+                            assertFalse(tag, modelSawImage)
+                            assertEquals(tag, 1, modelCalls)
+                            assertEquals(tag, AgentRunStatus.COMPLETED, ctrl.state.value.status)
+                        }
+                        mode == VisionMode.SMART && size == 6 -> {
+                            // Key v1.0.4 fix: SMART on rich 6-node screen MUST NOT capture screenshot or false-pause on trunc!
+                            assertFalse("$tag must NOT capture image", everCapturedImage)
+                            assertFalse("$tag capturedScreenshotLocally", rec.capturedScreenshotLocally)
+                            assertFalse("$tag sentScreenshotToModel", rec.sentScreenshotToModel)
+                            assertTrue("$tag sentUiTextToModel", rec.sentUiTextToModel)
+                            assertEquals(tag, 1, modelCalls)
+                            assertEquals(tag, AgentRunStatus.COMPLETED, ctrl.state.value.status)
+                        }
+                        trunc -> {
+                            // SMART with 2 nodes or ALWAYS: captures image -> fails closed on TREE_TRUNCATED
+                            assertTrue(tag, everCapturedImage)
+                            assertTrue(tag, rec.capturedScreenshotLocally)
+                            assertTrue(tag, rec.pausedForSafety)
+                            assertEquals(tag, 0, modelCalls)
+                            assertEquals(tag, SafetyCategory.TREE_TRUNCATED, ctrl.state.value.pauseCategory)
+                        }
+                        else -> {
+                            assertTrue(tag, everCapturedImage)
+                            assertTrue(tag, rec.sentScreenshotToModel)
+                            assertTrue(tag, modelSawImage)
+                            assertEquals(tag, 1, modelCalls)
+                            assertEquals(tag, AgentRunStatus.COMPLETED, ctrl.state.value.status)
+                        }
+                    }
+                    ctrl.emergencyStop(silent = true)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun toctouPreExecutionCheckBlocksAllExecutableActionsAndNullInputTarget() = runTest {
+        val safeRich = ScreenSnapshot(
+            "org.example.notes",
+            "Notes",
+            1080,
+            2400,
+            listOf(el(1, "标题", editable = true), el(2, "列表A"), el(3, "列表B"), el(4, "列表C"))
+        )
+        val payPopup = ScreenSnapshot("org.example.notes", "Notes", 1080, 2400, listOf(el(1, "确认支付", clickable = true)))
+
+        for (actionJson in listOf(
+            """{"action":"click","id":2}""",
+            """{"action":"long_press","id":2}""",
+            """{"action":"input","id":1,"text":"资料库"}""",
+            """{"action":"scroll","direction":"down"}""",
+            """{"action":"back"}""",
+            """{"action":"home"}""",
+            """{"action":"open_app","app":"日历"}"""
+        )) {
+            var llmCalled = false
+            var execCount = 0
+            val c = AgentController(
+                capturer = object : ScreenCapturer {
+                    override suspend fun capture(includeScreenshot: Boolean) = if (!llmCalled) safeRich else payPopup
+                },
+                executor = object : ActionExecutor {
+                    override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                        execCount++
+                        return ExecutionResult(true, "ok")
+                    }
+                },
+                llmFactory = {
+                    object : VisionLlmClient {
+                        override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?): String {
+                            llmCalled = true
+                            return actionJson
+                        }
+                    }
+                },
+                scope = this,
+                delayFn = {}
+            )
+            c.startTask("浏览笔记", baseConfig.copy(maxSteps = 1))
+            advanceUntilIdle()
+            assertEquals("Must block $actionJson", 0, execCount)
+            assertEquals("Must pause on $actionJson", AgentRunStatus.PAUSED_FOR_USER, c.state.value.status)
+            assertEquals("Must flag PAYMENT_OR_AUTH for $actionJson", SafetyCategory.PAYMENT_OR_AUTH, c.state.value.pauseCategory)
+            c.emergencyStop(silent = true)
+        }
+
+        // InputText without elementId MUST fail closed even when strictSafetyMode=false
+        var blindExec = 0
+        val blindCtrl = AgentController(
+            capturer = object : ScreenCapturer {
+                override suspend fun capture(includeScreenshot: Boolean) = safeRich
+            },
+            executor = object : ActionExecutor {
+                override suspend fun execute(action: AgentAction, snapshot: ScreenSnapshot): ExecutionResult {
+                    blindExec++
+                    return ExecutionResult(true, "should never run")
+                }
+            },
+            llmFactory = {
+                object : VisionLlmClient {
+                    override suspend fun decideNextAction(systemPrompt: String, userPrompt: String, screenshotBase64: String?) =
+                        """{"action":"input","text":"盲输内容"}"""
+                }
+            },
+            scope = this,
+            delayFn = {}
+        )
+        blindCtrl.startTask("测试无ID输入", baseConfig.copy(strictSafetyMode = false, maxSteps = 1))
+        advanceUntilIdle()
+        assertEquals(0, blindExec)
+        assertEquals(SafetyCategory.UNKNOWN_TARGET, blindCtrl.state.value.pauseCategory)
+        blindCtrl.emergencyStop(silent = true)
+    }
 }

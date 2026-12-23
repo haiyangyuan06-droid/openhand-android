@@ -31,6 +31,19 @@ class StuckDetector(
         return digest.take(6).joinToString("") { "%02x".format(it) }
     }
 
+    /** Read-only check used before taking a SMART screenshot to predict whether this screen repeats/oscillates. */
+    fun wouldBeStuck(hash: String): Boolean {
+        val list = recentHashes.toMutableList()
+        list.add(hash)
+        val n = list.size
+        var streak = 1
+        for (i in n - 2 downTo 0) {
+            if (list[i] == hash) streak++ else break
+        }
+        if (streak >= maxIdenticalStreak) return true
+        return n >= 4 && list[n - 1] == list[n - 3] && list[n - 2] == list[n - 4] && list[n - 1] != list[n - 2]
+    }
+
     fun record(hash: String): StuckStatus {
         recentHashes.addLast(hash)
         while (recentHashes.size > 8) {

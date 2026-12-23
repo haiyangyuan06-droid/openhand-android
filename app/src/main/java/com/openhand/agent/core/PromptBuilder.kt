@@ -29,10 +29,22 @@ object PromptBuilder {
 - 遇到以上情况立刻返回 ask_user，交由用户亲自处理。"""
 
     /**
+     * Pure tree-level check for two-phase SMART capture: decides whether a screenshot should be
+     * requested at all, avoiding unnecessary screen captures on text-rich pages (>= 4 interactive nodes).
+     */
+    fun needsVisionForTree(snapshot: ScreenSnapshot, isStuck: Boolean): Boolean {
+        if (isStuck || snapshot.hasOpaqueWebOrSurface) return true
+        val richInteractive = snapshot.elements.count {
+            (it.clickable || it.editable) && (it.text.isNotBlank() || it.contentDesc.isNotBlank() || it.hintText.isNotBlank())
+        }
+        return richInteractive < 4
+    }
+
+    /**
      * SMART vision policy:
      * - TEXT_ONLY -> never attach image
      * - ALWAYS -> attach image whenever available
-     * - SMART -> attach image only if UI tree is sparse (< 4 labeled interactive nodes) or agent is stuck
+     * - SMART -> attach image only if UI tree is sparse (< 4 labeled interactive nodes), opaque WebView/Canvas, or agent is stuck
      */
     fun shouldAttachVision(
         snapshot: ScreenSnapshot,
@@ -43,13 +55,7 @@ object PromptBuilder {
         return when (mode) {
             VisionMode.TEXT_ONLY -> false
             VisionMode.ALWAYS -> true
-            VisionMode.SMART -> {
-                if (isStuck) return true
-                val richInteractive = snapshot.elements.count {
-                    (it.clickable || it.editable) && (it.text.isNotBlank() || it.contentDesc.isNotBlank())
-                }
-                richInteractive < 4
-            }
+            VisionMode.SMART -> needsVisionForTree(snapshot, isStuck)
         }
     }
 
@@ -91,7 +97,9 @@ object PromptBuilder {
                     if (el.scrollable) add("可滚动")
                     if (el.checked) add("已选")
                 }.joinToString(",")
-                val label = SafetyGuard.redactSensitiveText(el.label.replace("\n", " ").take(48))
+                // ALWAYS redact PII BEFORE truncating so a bank card/ID straddling char 48 never leaks half-digits!
+                val redacted = SafetyGuard.redactSensitiveText(el.label.replace("\n", " "))
+                val label = ActionParser.takeCodePoints(redacted, 48)
                 appendLine("[${el.id}] ${el.shortType()} \"$label\" ($flags) 中心(${el.bounds.centerX},${el.bounds.centerY})")
             }
         }

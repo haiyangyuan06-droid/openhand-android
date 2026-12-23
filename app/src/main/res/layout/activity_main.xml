@@ -2,7 +2,6 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg_paper"
     android:fillViewport="true"
     android:filterTouchesWhenObscured="true">
 
@@ -15,7 +14,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="OpenHand 手机视觉操控助手"
+            android:text="@string/main_title"
             android:textColor="@color/ink_primary"
             android:textSize="22sp"
             android:textStyle="bold" />
@@ -24,7 +23,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="免 Root · 视觉+控件树混合操控 · 遇到验证码/密码/支付自动暂停移交人工"
+            android:text="@string/main_subtitle"
             android:textColor="@color/ink_muted"
             android:textSize="13sp" />
 
@@ -40,7 +39,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="第一步：开启手机权限"
+                android:text="@string/step1_title"
                 android:textColor="@color/ink_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -56,7 +55,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="1. 无障碍服务（读屏+点击+截屏）"
+                    android:text="@string/perm_acc_label"
                     android:textColor="@color/ink_primary"
                     android:textSize="13sp" />
 
@@ -65,7 +64,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="8dp"
-                    android:text="未开启"
+                    android:text="@string/status_disabled"
                     android:textSize="12sp"
                     android:textStyle="bold" />
 
@@ -73,7 +72,7 @@
                     android:id="@+id/btn_open_acc"
                     android:layout_width="wrap_content"
                     android:layout_height="36dp"
-                    android:text="去开启"
+                    android:text="@string/btn_go_enable"
                     android:textSize="12sp" />
             </LinearLayout>
 
@@ -88,7 +87,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="2. 悬浮窗权限（全局急停与接管）"
+                    android:text="@string/perm_overlay_label"
                     android:textColor="@color/ink_primary"
                     android:textSize="13sp" />
 
@@ -97,7 +96,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="8dp"
-                    android:text="未开启"
+                    android:text="@string/status_disabled"
                     android:textSize="12sp"
                     android:textStyle="bold" />
 
@@ -105,7 +104,7 @@
                     android:id="@+id/btn_open_overlay"
                     android:layout_width="wrap_content"
                     android:layout_height="36dp"
-                    android:text="去开启"
+                    android:text="@string/btn_go_enable"
                     android:textSize="12sp" />
             </LinearLayout>
 
@@ -114,7 +113,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="开启 / 关闭悬浮控制条" />
+                android:text="@string/btn_toggle_hud" />
         </LinearLayout>
 
         <!-- Card 2: Model Config -->
@@ -129,7 +128,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="第二步：接入视觉大模型（兼容 OpenAI 接口）"
+                android:text="@string/step2_title"
                 android:textColor="@color/ink_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -141,39 +140,44 @@
                 android:scrollbars="none">
 
                 <LinearLayout
+                    style="?android:attr/buttonBarStyle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:orientation="horizontal">
 
                     <Button
                         android:id="@+id/btn_preset_qwen"
+                        style="?android:attr/buttonBarButtonStyle"
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
                         android:layout_marginEnd="6dp"
-                        android:text="通义 Qwen-VL"
+                        android:text="@string/preset_qwen"
                         android:textSize="12sp" />
 
                     <Button
                         android:id="@+id/btn_preset_gemini"
+                        style="?android:attr/buttonBarButtonStyle"
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
                         android:layout_marginEnd="6dp"
-                        android:text="Gemini Flash"
+                        android:text="@string/preset_gemini"
                         android:textSize="12sp" />
 
                     <Button
                         android:id="@+id/btn_preset_openai"
+                        style="?android:attr/buttonBarButtonStyle"
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
                         android:layout_marginEnd="6dp"
-                        android:text="GPT-4o-mini"
+                        android:text="@string/preset_openai"
                         android:textSize="12sp" />
 
                     <Button
                         android:id="@+id/btn_preset_ollama"
+                        style="?android:attr/buttonBarButtonStyle"
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
-                        android:text="局域网 Ollama"
+                        android:text="@string/preset_ollama"
                         android:textSize="12sp" />
                 </LinearLayout>
             </HorizontalScrollView>
@@ -183,7 +187,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:hint="接口地址 Base URL"
+                android:hint="@string/hint_base_url"
                 android:importantForAutofill="no"
                 android:inputType="textUri"
                 android:textSize="13sp" />
@@ -193,7 +197,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:hint="模型名（如 qwen-vl-plus / gemini-2.5-flash）"
+                android:hint="@string/hint_model"
                 android:importantForAutofill="no"
                 android:inputType="text"
                 android:textSize="13sp" />
@@ -203,7 +207,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:hint="API Key（仅保存在本机，不经过任何第三方中转）"
+                android:hint="@string/hint_api_key"
                 android:importantForAutofill="no"
                 android:inputType="textPassword"
                 android:textSize="13sp" />
@@ -212,7 +216,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="视觉传图策略："
+                android:text="@string/label_vision_mode"
                 android:textColor="@color/ink_muted"
                 android:textSize="12sp" />
 
@@ -226,7 +230,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:checked="true"
-                android:text="严格安全围栏（额外拦截卸载/格式化/注销、空白裸坐标、超限控件树）"
+                android:text="@string/cb_strict_safety"
                 android:textSize="13sp" />
 
             <CheckBox
@@ -234,14 +238,14 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:checked="false"
-                android:text="整包保护微信（关闭时允许普通聊天，但微信支付/转账/红包仍始终强制拦截）"
+                android:text="@string/cb_protect_wechat"
                 android:textSize="13sp" />
 
             <CheckBox
                 android:id="@+id/cb_offline_demo"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="离线演示模式（无 API Key 时测试无障碍手势通道）"
+                android:text="@string/cb_offline_demo"
                 android:textSize="13sp" />
 
             <Button
@@ -249,7 +253,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="保存配置" />
+                android:text="@string/btn_save_cfg" />
         </LinearLayout>
 
         <!-- Card 3: Task Runner -->
@@ -264,7 +268,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="第三步：下达指令并运行"
+                android:text="@string/step3_title"
                 android:textColor="@color/ink_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -275,13 +279,14 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:gravity="top"
-                android:hint="例如：打开设置，进入显示与亮度，开启深色模式"
+                android:hint="@string/hint_goal"
                 android:importantForAutofill="no"
                 android:inputType="textMultiLine"
                 android:minLines="2"
                 android:textSize="14sp" />
 
             <LinearLayout
+                style="?android:attr/buttonBarStyle"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
@@ -289,28 +294,31 @@
 
                 <Button
                     android:id="@+id/btn_start_task"
+                    style="?android:attr/buttonBarButtonStyle"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1"
-                    android:text="开始执行" />
+                    android:text="@string/btn_start_task" />
 
                 <Button
                     android:id="@+id/btn_resume"
+                    style="?android:attr/buttonBarButtonStyle"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1"
                     android:enabled="false"
-                    android:text="人工接管后继续" />
+                    android:text="@string/btn_resume" />
 
                 <Button
                     android:id="@+id/btn_stop"
+                    style="?android:attr/buttonBarButtonStyle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:backgroundTint="@color/accent_danger"
                     android:enabled="false"
-                    android:text="急停" />
+                    android:text="@string/btn_stop"
+                    android:textColor="@color/accent_danger" />
             </LinearLayout>
 
             <TextView
@@ -320,7 +328,7 @@
                 android:layout_marginTop="10dp"
                 android:background="@color/bg_subtle"
                 android:padding="10dp"
-                android:text="状态：就绪"
+                android:text="@string/status_ready"
                 android:textColor="@color/ink_primary"
                 android:textSize="13sp" />
 
@@ -330,7 +338,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:fontFamily="monospace"
-                android:text="暂无执行记录"
+                android:text="@string/logs_initial"
                 android:textColor="@color/ink_muted"
                 android:textSize="12sp" />
         </LinearLayout>

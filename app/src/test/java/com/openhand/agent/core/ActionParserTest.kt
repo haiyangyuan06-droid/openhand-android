@@ -130,8 +130,35 @@ class ActionParserTest {
     @Test
     fun capsInputTextLengthToTwoThousandChars() {
         val longText = "A".repeat(3500)
-        val act = ActionParser.parse("""{"action":"input","id":2,"text":"$longText"}""", sampleSnapshot)
-        assertTrue(act is AgentAction.InputText)
-        assertEquals(2000, (act as AgentAction.InputText).text.length)
+        val act = ActionParser.parse("""{"action":"input","id":2,"text":"$longText","submit":true}""", sampleSnapshot)
+        assertTrue("Oversized input MUST fail closed to AskUser instead of silent truncation", act is AgentAction.AskUser)
+        assertEquals(SafetyCategory.UNKNOWN_TARGET, (act as AgentAction.AskUser).category)
+    }
+
+    @Test
+    fun enforcesExactCodePointBoundariesWithEmojiAndSubmitFlag() {
+        val len1999 = "文".repeat(1999)
+        val a1999 = ActionParser.parse("""{"action":"input","id":2,"text":"$len1999","submit":true}""", sampleSnapshot)
+        assertTrue(a1999 is AgentAction.InputText)
+        assertEquals(len1999, (a1999 as AgentAction.InputText).text)
+        assertTrue(a1999.submit)
+
+        val len2000 = "文".repeat(2000)
+        val a2000 = ActionParser.parse("""{"action":"input","id":2,"text":"$len2000","submit":true}""", sampleSnapshot)
+        assertTrue(a2000 is AgentAction.InputText)
+        assertEquals(2000, (a2000 as AgentAction.InputText).text.length)
+
+        // 1999 CJK + 1 supplementary Emoji = 2000 code points, 2001 UTF-16 Chars -> MUST NOT slice surrogate!
+        val emoji2000Cp = "文".repeat(1999) + "🌱"
+        val aEmoji = ActionParser.parse("""{"action":"input","id":2,"text":"$emoji2000Cp","submit":true}""", sampleSnapshot)
+        assertTrue(aEmoji is AgentAction.InputText)
+        val emojiText = (aEmoji as AgentAction.InputText).text
+        assertEquals(emoji2000Cp, emojiText)
+        org.junit.Assert.assertFalse(emojiText.last().isHighSurrogate())
+
+        // 2001 code points with submit=true MUST fail closed to AskUser
+        val len2001 = "文".repeat(2001)
+        val a2001 = ActionParser.parse("""{"action":"input","id":2,"text":"$len2001","submit":true}""", sampleSnapshot)
+        assertTrue("2001 code points with submit=true must fail closed", a2001 is AgentAction.AskUser)
     }
 }

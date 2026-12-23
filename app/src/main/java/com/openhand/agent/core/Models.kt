@@ -34,12 +34,14 @@ data class UiElement(
     val editable: Boolean = false,
     val scrollable: Boolean = false,
     val isPassword: Boolean = false,
-    val checked: Boolean = false
+    val checked: Boolean = false,
+    val hintText: String = ""
 ) {
     val label: String
         get() = when {
             text.isNotBlank() -> text.trim()
             contentDesc.isNotBlank() -> contentDesc.trim()
+            hintText.isNotBlank() -> hintText.trim()
             resourceId.isNotBlank() -> resourceId.substringAfterLast('/')
             else -> className.substringAfterLast('.')
         }
@@ -186,7 +188,7 @@ enum class VisionMode {
     TEXT_ONLY
 }
 
-/** Runtime configuration saved on device (apiKey stored separately in Android Keystore EncryptedSharedPreferences). */
+/** Runtime configuration saved on device (apiKey stored per-origin in Android Keystore AES-GCM vault). */
 data class AgentConfig(
     val baseUrl: String = "https://dashscope.aliyuncs.com/compatible-mode/v1",
     val apiKey: String = "",
@@ -197,7 +199,8 @@ data class AgentConfig(
     val humanizeGestures: Boolean = true,
     val strictSafetyMode: Boolean = true,
     val protectWeChatCompletely: Boolean = false,
-    val offlineDemoMode: Boolean = false
+    val offlineDemoMode: Boolean = false,
+    val boundKeyOrigin: String = ""
 )
 
 enum class AgentRunStatus {
@@ -216,7 +219,11 @@ data class StepRecord(
     val outcome: String,
     val usedVision: Boolean,
     val durationMs: Long,
-    val blockedBySafety: Boolean = false
+    val blockedBySafety: Boolean = false,
+    val capturedScreenshotLocally: Boolean = usedVision,
+    val sentScreenshotToModel: Boolean = usedVision,
+    val sentUiTextToModel: Boolean = false,
+    val pausedForSafety: Boolean = blockedBySafety
 )
 
 data class AgentUiState(

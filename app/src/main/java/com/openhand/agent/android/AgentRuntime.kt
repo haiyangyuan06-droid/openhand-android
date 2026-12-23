@@ -8,6 +8,7 @@ import com.openhand.agent.core.ActionExecutor
 import com.openhand.agent.core.AgentAction
 import com.openhand.agent.core.AgentConfig
 import com.openhand.agent.core.AgentController
+import com.openhand.agent.core.EndpointPolicy
 import com.openhand.agent.core.ExecutionResult
 import com.openhand.agent.core.OfflineDemoLlmClient
 import com.openhand.agent.core.OpenAiCompatibleClient
@@ -19,16 +20,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Process-wide runtime registry wiring AccessibilityService, hardware-backed EncryptedSharedPreferences
- * (Android Keystore AES256-GCM for API Key storage), and AgentController.
+ * Process-wide runtime registry wiring AccessibilityService, leak-free HUD state flows,
+ * per-origin KeystoreAesGcmVault storage (with safe one-time v1.0.3 migration), and AgentController.
  */
 object AgentRuntime {
 
     private const val PREF_NAME = "openhand_config"
-    private const val SECRET_PREF_NAME = "openhand_secrets_encrypted"
+    private const val LEGACY_SECRET_PREF_NAME = "openhand_secrets_encrypted"
 
     private val _accessibilityConnected = MutableStateFlow(false)
     val accessibilityConnected: StateFlow<Boolean> = _accessibilityConnected.asStateFlow()
+
+    private val _hudRunning = MutableStateFlow(false)
+    val hudRunning: StateFlow<Boolean> = _hudRunning.asStateFlow()
+
+    private val _hudVisible = MutableStateFlow(true)
+    val hudVisible: StateFlow<Boolean> = _hudVisible.asStateFlow()
 
     private val dynamicCapturer = object : ScreenCapturer {
         override suspend fun capture(includeScreenshot: Boolean): ScreenSnapshot {
@@ -56,7 +63,8 @@ object AgentRuntime {
                 OpenAiCompatibleClient(
                     baseUrl = cfg.baseUrl,
                     apiKey = cfg.apiKey,
-                    model = cfg.model
+                    model = cfg.model,
+                    boundKeyOrigin = cfg.boundKeyOrigin
                 )
             }
         }
@@ -66,50 +74,80 @@ object AgentRuntime {
         _accessibilityConnected.value = connected
     }
 
+    fun onHudRunningChanged(running: Boolean) {
+        _hudRunning.value = running
+        if (running) _hudVisible.value = true
+    }
+
+    fun setHudOverlayVisible(visible: Boolean) {
+        _hudVisible.value = visible
+    }
+
+    fun isHudRunning(): Boolean = _hudRunning.value
+
     data class SaveConfigResult(
         val ok: Boolean,
         val warning: String? = null
     )
 
     @Suppress("DEPRECATION")
-    private fun securePrefs(context: Context): Result<SharedPreferences> = runCatching {
+    private fun legacyEncryptedPrefs(context: Context): SharedPreferences? = runCatching {
         val masterKey = MasterKey.Builder(context.applicationContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
         EncryptedSharedPreferences.create(
             context.applicationContext,
-            SECRET_PREF_NAME,
+            LEGACY_SECRET_PREF_NAME,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
+    }.getOrNull()
+
+    /** Returns the API key strictly bound to the given URL's canonical `scheme://host:port` origin. */
+    fun loadKeyForUrl(context: Context, rawUrl: String): Pair<String, String> {
+        val origin = EndpointPolicy.originKeyOf(rawUrl)
+        if (origin.isEmpty()) return "" to ""
+        return origin to KeystoreAesGcmVault.getKeyForOrigin(context, origin)
     }
 
     fun loadConfig(context: Context): AgentConfig {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val encrypted = securePrefs(context).getOrNull()
+        val savedBaseUrl = sp.getString("base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1").orEmpty()
+        val originKey = EndpointPolicy.originKeyOf(savedBaseUrl)
 
-        // Safe migration: ONLY scrub legacy plaintext api_key AFTER encrypted commit succeeds and verifies!
-        var apiKey = encrypted?.getString("api_key", "").orEmpty()
-        val legacyKey = sp.getString("api_key", "").orEmpty()
-        if (legacyKey.isNotBlank()) {
-            if (apiKey.isBlank()) {
-                apiKey = legacyKey
-                val migrated = encrypted != null &&
-                    encrypted.edit().putString("api_key", legacyKey).commit() &&
-                    encrypted.getString("api_key", "") == legacyKey
-                if (migrated) {
+        var apiKey = if (originKey.isNotEmpty()) KeystoreAesGcmVault.getKeyForOrigin(context, originKey) else ""
+
+        // One-time migration from v1.0.3 global EncryptedSharedPreferences -> v1.0.4 per-origin KeystoreAesGcmVault
+        if (apiKey.isBlank() && originKey.isNotEmpty()) {
+            val legacyEnc = legacyEncryptedPrefs(context)
+            val legacyEncKey = legacyEnc?.getString("api_key", "").orEmpty()
+            if (legacyEncKey.isNotBlank()) {
+                val res = KeystoreAesGcmVault.putKeyForOrigin(context, originKey, legacyEncKey)
+                apiKey = legacyEncKey
+                if (res.persistedToKeystore) {
+                    legacyEnc?.edit()?.remove("api_key")?.apply()
+                }
+            }
+        }
+
+        // One-time migration from v1.0.0 legacy plaintext api_key ONLY after encrypted write succeeds & verifies
+        val legacyPlainKey = sp.getString("api_key", "").orEmpty()
+        if (legacyPlainKey.isNotBlank()) {
+            if (apiKey.isBlank() && originKey.isNotEmpty()) {
+                apiKey = legacyPlainKey
+                val res = KeystoreAesGcmVault.putKeyForOrigin(context, originKey, legacyPlainKey)
+                if (res.persistedToKeystore) {
                     sp.edit().remove("api_key").apply()
                 }
-            } else {
-                // Already safely present in encrypted store -> safe to remove legacy plaintext copy
+            } else if (apiKey.isNotBlank()) {
                 sp.edit().remove("api_key").apply()
             }
         }
 
         val visionStr = sp.getString("vision_mode", VisionMode.SMART.name) ?: VisionMode.SMART.name
         return AgentConfig(
-            baseUrl = sp.getString("base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1").orEmpty(),
+            baseUrl = savedBaseUrl,
             apiKey = apiKey,
             model = sp.getString("model", "qwen-vl-plus").orEmpty(),
             visionMode = runCatching { VisionMode.valueOf(visionStr) }.getOrDefault(VisionMode.SMART),
@@ -118,33 +156,21 @@ object AgentRuntime {
             humanizeGestures = sp.getBoolean("humanize_gestures", true),
             strictSafetyMode = sp.getBoolean("strict_safety_mode", true),
             protectWeChatCompletely = sp.getBoolean("protect_wechat_completely", false),
-            offlineDemoMode = sp.getBoolean("offline_demo_mode", false)
+            offlineDemoMode = sp.getBoolean("offline_demo_mode", false),
+            boundKeyOrigin = originKey
         )
     }
 
     fun saveConfig(context: Context, config: AgentConfig): SaveConfigResult {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val cleanUrl = config.baseUrl.trim()
+        val originKey = EndpointPolicy.originKeyOf(cleanUrl)
         val cleanKey = config.apiKey.trim()
 
-        val secRes = securePrefs(context)
-        val encrypted = secRes.getOrNull()
-        var keySaved = false
-        var warning: String? = null
-
-        if (encrypted != null) {
-            keySaved = encrypted.edit().putString("api_key", cleanKey).commit()
-            if (!keySaved && cleanKey.isNotBlank()) {
-                warning = "警告：Android Keystore 加密写入失败，API Key 未能保存，请检查系统安全设置后重试。"
-            }
-        } else if (cleanKey.isNotBlank()) {
-            val err = secRes.exceptionOrNull()?.javaClass?.simpleName ?: "KeystoreError"
-            warning = "警告：本机 Android Keystore 不可用（$err），为避免明文泄露未保存 API Key；仅保留本次内存会话。"
-        } else {
-            keySaved = true
-        }
+        val vaultRes = KeystoreAesGcmVault.putKeyForOrigin(context, originKey, cleanKey)
 
         val editor = sp.edit()
-            .putString("base_url", config.baseUrl.trim())
+            .putString("base_url", cleanUrl)
             .putString("model", config.model.trim())
             .putString("vision_mode", config.visionMode.name)
             .putInt("max_steps", config.maxSteps)
@@ -154,12 +180,11 @@ object AgentRuntime {
             .putBoolean("protect_wechat_completely", config.protectWeChatCompletely)
             .putBoolean("offline_demo_mode", config.offlineDemoMode)
 
-        // Only scrub legacy plaintext api_key when encrypted storage succeeded (or user cleared the key)
-        if (keySaved || cleanKey.isEmpty()) {
+        if (vaultRes.persistedToKeystore || cleanKey.isEmpty()) {
             editor.remove("api_key")
         }
         editor.apply()
 
-        return SaveConfigResult(ok = warning == null, warning = warning)
+        return SaveConfigResult(ok = vaultRes.warning == null, warning = vaultRes.warning)
     }
 }

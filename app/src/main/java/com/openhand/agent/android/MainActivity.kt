@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -22,14 +24,15 @@ import androidx.lifecycle.lifecycleScope
 import com.openhand.agent.R
 import com.openhand.agent.core.AgentConfig
 import com.openhand.agent.core.AgentRunStatus
+import com.openhand.agent.core.EndpointPolicy
 import com.openhand.agent.core.VisionMode
 import kotlinx.coroutines.launch
 
 /**
- * Main setup and control console for OpenHand:
- * 1) 3-step permission checklist (Accessibility, Floating Overlay, Notifications)
- * 2) Multimodal LLM provider presets (Qwen-VL, Gemini, GPT-4o, Ollama, Offline Demo)
- * 3) Task runner + emergency stop / resume + step-by-step trace log
+ * Main setup and control console for OpenHand (v1.0.4):
+ * - Enforces per-origin API key isolation when switching provider presets or editing Base URL.
+ * - Uses Android string resources throughout (zero SetTextI18n / HardcodedText warnings).
+ * - Displays all 4 honest data-boundary flags per step in the trace log.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -48,6 +51,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnResume: Button
     private lateinit var btnStop: Button
 
+    /** Tracks the canonical `scheme://host:port` origin currently represented in `etApiKey`. */
+    private var activeOriginKey: String = ""
+    /** Temporary in-memory unsaved edits per origin so switching providers NEVER leaks keys across domains. */
+    private val draftKeysByOrigin = mutableMapOf<String, String>()
+    private var suppressOriginWatcher = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -55,6 +64,7 @@ class MainActivity : AppCompatActivity() {
         bindViews()
         setupVisionSpinner()
         loadConfigIntoForm()
+        setupOriginIsolationWatcher()
         setupClickListeners()
         observeRuntime()
     }
@@ -82,15 +92,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupVisionSpinner() {
-        val labels = listOf("智能省流（推荐）", "始终附带截图", "纯控件文本（最省钱）")
+        val labels = listOf(
+            getString(R.string.vision_smart),
+            getString(R.string.vision_always),
+            getString(R.string.vision_text_only)
+        )
         spVisionMode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
     }
 
     private fun loadConfigIntoForm() {
         val cfg = AgentRuntime.loadConfig(this)
+        suppressOriginWatcher = true
         etBaseUrl.setText(cfg.baseUrl)
+        activeOriginKey = cfg.boundKeyOrigin
         etApiKey.setText(cfg.apiKey)
+        if (activeOriginKey.isNotEmpty() && cfg.apiKey.isNotBlank()) {
+            draftKeysByOrigin[activeOriginKey] = cfg.apiKey
+        }
         etModel.setText(cfg.model)
+        suppressOriginWatcher = false
+
         spVisionMode.setSelection(
             when (cfg.visionMode) {
                 VisionMode.SMART -> 0
@@ -103,20 +124,81 @@ class MainActivity : AppCompatActivity() {
         cbOfflineDemo.isChecked = cfg.offlineDemoMode
     }
 
+    private fun setupOriginIsolationWatcher() {
+        etBaseUrl.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressOriginWatcher) return
+                syncKeyFieldToUrl(s?.toString().orEmpty(), notifyUser = false)
+            }
+        })
+    }
+
+    /** Isolates `etApiKey` strictly by canonical `scheme://host:port` origin whenever URL/preset changes. */
+    private fun syncKeyFieldToUrl(newBaseUrl: String, notifyUser: Boolean) {
+        val newOrigin = EndpointPolicy.originKeyOf(newBaseUrl)
+        if (newOrigin == activeOriginKey) return
+
+        // Preserve any draft text under the OLD origin ONLY; never copy it to the NEW origin.
+        if (activeOriginKey.isNotEmpty()) {
+            val oldTyped = etApiKey.text.toString().trim()
+            if (oldTyped.isNotEmpty()) {
+                draftKeysByOrigin[activeOriginKey] = oldTyped
+            } else {
+                draftKeysByOrigin.remove(activeOriginKey)
+            }
+        }
+
+        activeOriginKey = newOrigin
+        if (newOrigin.isEmpty()) {
+            etApiKey.setText("")
+            if (notifyUser) {
+                Toast.makeText(this, getString(R.string.toast_origin_invalid), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val nextKey = draftKeysByOrigin[newOrigin] ?: KeystoreAesGcmVault.getKeyForOrigin(this, newOrigin)
+        etApiKey.setText(nextKey)
+        if (notifyUser) {
+            Toast.makeText(this, getString(R.string.toast_origin_switched, newOrigin), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applyProviderPreset(urlRes: Int, modelRes: Int) {
+        val targetUrl = getString(urlRes)
+        val targetModel = getString(modelRes)
+        // Swap key field BEFORE/WITH URL change so the new provider NEVER inherits the previous provider's key.
+        syncKeyFieldToUrl(targetUrl, notifyUser = true)
+        suppressOriginWatcher = true
+        etBaseUrl.setText(targetUrl)
+        etModel.setText(targetModel)
+        suppressOriginWatcher = false
+        cbOfflineDemo.isChecked = false
+    }
+
     private fun readConfigFromForm(): AgentConfig {
+        val baseUrl = etBaseUrl.text.toString().trim()
+        val originKey = EndpointPolicy.originKeyOf(baseUrl)
         val mode = when (spVisionMode.selectedItemPosition) {
             1 -> VisionMode.ALWAYS
             2 -> VisionMode.TEXT_ONLY
             else -> VisionMode.SMART
         }
+        val key = etApiKey.text.toString().trim()
+        if (originKey.isNotEmpty()) {
+            if (key.isNotEmpty()) draftKeysByOrigin[originKey] = key else draftKeysByOrigin.remove(originKey)
+        }
         return AgentConfig(
-            baseUrl = etBaseUrl.text.toString().trim(),
-            apiKey = etApiKey.text.toString().trim(),
+            baseUrl = baseUrl,
+            apiKey = key,
             model = etModel.text.toString().trim(),
             visionMode = mode,
             strictSafetyMode = cbStrictSafety.isChecked,
             protectWeChatCompletely = cbProtectWeChat.isChecked,
-            offlineDemoMode = cbOfflineDemo.isChecked
+            offlineDemoMode = cbOfflineDemo.isChecked,
+            boundKeyOrigin = originKey
         )
     }
 
@@ -135,40 +217,31 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btn_toggle_hud).setOnClickListener {
             if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "请先开启「悬浮窗权限」", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_need_overlay), Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             requestNotificationPermissionIfNeeded()
             val intent = Intent(this, FloatingHudService::class.java)
-            if (FloatingHudService.isRunning()) {
+            if (AgentRuntime.isHudRunning()) {
                 stopService(intent)
-                Toast.makeText(this, "已关闭悬浮控制条", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_hud_closed), Toast.LENGTH_SHORT).show()
             } else {
                 ContextCompat.startForegroundService(this, intent)
-                Toast.makeText(this, "悬浮控制条已开启", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_hud_opened), Toast.LENGTH_SHORT).show()
             }
         }
 
-        // Provider quick presets
         findViewById<Button>(R.id.btn_preset_qwen).setOnClickListener {
-            etBaseUrl.setText("https://dashscope.aliyuncs.com/compatible-mode/v1")
-            etModel.setText("qwen-vl-plus")
-            cbOfflineDemo.isChecked = false
+            applyProviderPreset(R.string.preset_qwen_url, R.string.preset_qwen_model)
         }
         findViewById<Button>(R.id.btn_preset_gemini).setOnClickListener {
-            etBaseUrl.setText("https://generativelanguage.googleapis.com/v1beta/openai")
-            etModel.setText("gemini-2.5-flash")
-            cbOfflineDemo.isChecked = false
+            applyProviderPreset(R.string.preset_gemini_url, R.string.preset_gemini_model)
         }
         findViewById<Button>(R.id.btn_preset_openai).setOnClickListener {
-            etBaseUrl.setText("https://api.openai.com/v1")
-            etModel.setText("gpt-4o-mini")
-            cbOfflineDemo.isChecked = false
+            applyProviderPreset(R.string.preset_openai_url, R.string.preset_openai_model)
         }
         findViewById<Button>(R.id.btn_preset_ollama).setOnClickListener {
-            etBaseUrl.setText("http://127.0.0.1:11434/v1")
-            etModel.setText("qwen2.5vl:7b")
-            cbOfflineDemo.isChecked = false
+            applyProviderPreset(R.string.preset_ollama_url, R.string.preset_ollama_model)
         }
 
         etApiKey.setOnFocusChangeListener { _, hasFocus ->
@@ -184,9 +257,9 @@ class MainActivity : AppCompatActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             val res = AgentRuntime.saveConfig(this, readConfigFromForm())
             if (res.ok) {
-                Toast.makeText(this, "模型与安全配置已保存", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_cfg_saved), Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(this, res.warning ?: "配置保存出现异常", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, res.warning ?: getString(R.string.toast_cfg_save_err), Toast.LENGTH_LONG).show()
             }
         }
 
@@ -200,11 +273,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (!OpenHandAccessibilityService.isConnected()) {
-                Toast.makeText(this, "请先开启 OpenHand 无障碍服务", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, getString(R.string.toast_need_acc), Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
 
-            if (Settings.canDrawOverlays(this) && !FloatingHudService.isRunning()) {
+            if (Settings.canDrawOverlays(this) && !AgentRuntime.isHudRunning()) {
                 requestNotificationPermissionIfNeeded()
                 ContextCompat.startForegroundService(this, Intent(this, FloatingHudService::class.java))
             }
@@ -230,21 +303,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
+            val yes = getString(R.string.yes_flag)
+            val no = getString(R.string.no_flag)
             AgentRuntime.controller.state.collect { st ->
-                tvRunStatus.text = "状态：${st.status.name}（${st.currentStep}/${st.maxSteps}）\n${st.statusMessage}"
+                tvRunStatus.text = getString(
+                    R.string.status_fmt,
+                    st.status.name,
+                    st.currentStep,
+                    st.maxSteps,
+                    st.statusMessage
+                )
                 btnResume.isEnabled = st.status == AgentRunStatus.PAUSED_FOR_USER
                 btnStop.isEnabled = st.status == AgentRunStatus.RUNNING || st.status == AgentRunStatus.PAUSED_FOR_USER
 
                 if (st.history.isEmpty()) {
-                    tvLogs.text = "暂无执行记录。填好模型配置并开启无障碍权限后，输入指令即可运行。"
+                    tvLogs.text = getString(R.string.logs_empty)
                 } else {
                     tvLogs.text = st.history.joinToString("\n") { rec ->
-                        val tag = when {
-                            rec.blockedBySafety -> "[安全拦截]"
-                            rec.usedVision -> "[视觉+控件]"
-                            else -> "[省流纯文本]"
-                        }
-                        "#${rec.stepIndex} $tag ${rec.actionSummary} -> ${rec.outcome} (${rec.durationMs}ms)"
+                        val tag = getString(
+                            R.string.log_boundary_fmt,
+                            if (rec.capturedScreenshotLocally) yes else no,
+                            if (rec.sentScreenshotToModel) yes else no,
+                            if (rec.sentUiTextToModel) yes else no,
+                            if (rec.pausedForSafety) yes else no
+                        )
+                        getString(R.string.log_line_fmt, rec.stepIndex, tag, rec.actionSummary, rec.outcome, rec.durationMs)
                     }
                 }
             }
@@ -253,13 +336,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPermissionBadges() {
         val accOk = OpenHandAccessibilityService.isConnected()
-        tvAccStatus.text = if (accOk) "已开启 ✓" else "未开启（必选）"
+        tvAccStatus.text = getString(if (accOk) R.string.status_enabled_check else R.string.status_disabled_required)
         tvAccStatus.setTextColor(
             ContextCompat.getColor(this, if (accOk) R.color.status_ok else R.color.status_warn)
         )
 
         val overlayOk = Settings.canDrawOverlays(this)
-        tvOverlayStatus.text = if (overlayOk) "已开启 ✓" else "未开启（推荐）"
+        tvOverlayStatus.text = getString(if (overlayOk) R.string.status_enabled_check else R.string.status_disabled_recommended)
         tvOverlayStatus.setTextColor(
             ContextCompat.getColor(this, if (overlayOk) R.color.status_ok else R.color.status_warn)
         )

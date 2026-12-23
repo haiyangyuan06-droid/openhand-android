@@ -9,10 +9,21 @@ import org.json.JSONObject
  */
 object ActionParser {
 
+    const val MAX_INPUT_CODE_POINTS = 2000
+
+    /** Surrogate-safe prefix helper (never splits an Emoji UTF-16 surrogate pair). */
+    internal fun takeCodePoints(input: String, maxCodePoints: Int): String {
+        if (maxCodePoints <= 0 || input.isEmpty()) return ""
+        val cpCount = input.codePointCount(0, input.length)
+        if (cpCount <= maxCodePoints) return input
+        val endIdx = input.offsetByCodePoints(0, maxCodePoints)
+        return input.substring(0, endIdx)
+    }
+
     fun parse(rawOutput: String, snapshot: ScreenSnapshot? = null): AgentAction {
         val jsonStr = extractJsonObject(rawOutput)
             ?: return AgentAction.AskUser(
-                reason = "模型返回内容不是合法 JSON，无法安全执行（原文片段：${rawOutput.take(80)}）"
+                reason = "模型返回内容不是合法 JSON，无法安全执行（原文片段：${takeCodePoints(rawOutput, 80)}）"
             )
 
         val obj = try {
@@ -24,7 +35,7 @@ object ActionParser {
         }
 
         val actionType = obj.optString("action", obj.optString("type", "")).trim().lowercase()
-        val reason = obj.optString("reason", obj.optString("thought", "")).trim()
+        val reason = takeCodePoints(obj.optString("reason", obj.optString("thought", "")).trim(), 160)
 
         return when (actionType) {
             "click", "tap", "press" -> {
@@ -63,17 +74,25 @@ object ActionParser {
 
             "input", "type", "input_text", "set_text" -> {
                 val id = optNullableInt(obj, "id") ?: optNullableInt(obj, "element_id")
-                val text = obj.optString("text", obj.optString("value", "")).take(2000)
+                val rawText = obj.optString("text", obj.optString("value", ""))
                 val submit = obj.optBoolean("submit", false)
-                if (text.isEmpty()) {
+                if (rawText.isEmpty()) {
                     AgentAction.AskUser(reason = "模型请求输入文本但 text 为空")
                 } else {
-                    AgentAction.InputText(
-                        elementId = id,
-                        text = text,
-                        submit = submit,
-                        reason = reason.ifBlank { "在输入框输入「$text」" }
-                    )
+                    val cpCount = rawText.codePointCount(0, rawText.length)
+                    if (cpCount > MAX_INPUT_CODE_POINTS) {
+                        AgentAction.AskUser(
+                            reason = "模型尝试输入超长文本（$cpCount 字，超过安全上限 $MAX_INPUT_CODE_POINTS 字），为防止静默截断并在 submit=true 时自动发送残缺内容，已暂停请人工处理。",
+                            category = SafetyCategory.UNKNOWN_TARGET
+                        )
+                    } else {
+                        AgentAction.InputText(
+                            elementId = id,
+                            text = rawText,
+                            submit = submit,
+                            reason = reason.ifBlank { "在输入框输入「${takeCodePoints(rawText, 32)}」" }
+                        )
+                    }
                 }
             }
 

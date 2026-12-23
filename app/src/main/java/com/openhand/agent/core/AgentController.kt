@@ -25,14 +25,14 @@ interface ActionExecutor {
 }
 
 /**
- * Core 5-step autonomous mobile agent loop (v1.0.2):
- * 1) Capture screen (Accessibility tree + optional SoM compressed screenshot)
- * 2) Local Stage-1 SafetyGuard check (BEFORE LLM call)
- * 3) Query Vision/Text LLM with SMART vision policy & StuckDetector feedback
- * 4) Pre-execution TOCTOU fresh capture (including blackout check when vision enabled) +
- *    target element identity re-binding (prevents clicking stale coordinates after layout shift!) +
- *    Stage-2 SafetyGuard validation
- * 5) Execute rebound action, fail honestly if offline demo gesture fails, repeat until terminal state
+ * Core 5-step autonomous mobile agent loop (v1.0.4):
+ * 1) Strict EndpointPolicy + boundKeyOrigin validation before starting any network session.
+ * 2) Two-phase SMART capture: read accessibility tree first, run Stage-1 tree guard, and ONLY capture
+ *    a screenshot when SMART actually needs vision (<4 interactive nodes, opaque WebView/Surface, or stuck).
+ * 3) Query Vision/Text LLM while recording all 4 honest data-boundary flags on StepRecord.
+ * 4) Unified pre-execution TOCTOU fresh capture & SafetyGuard checks across ALL executable actions
+ *    (Click, LongPress, InputText, Scroll, Back, Home, OpenApp, Wait) plus strict editable InputText re-binding.
+ * 5) Execute verified action, fail honestly if offline demo gesture fails, scrub secrets from errors.
  */
 class AgentController(
     private val capturer: ScreenCapturer,
@@ -58,14 +58,43 @@ class AgentController(
             return
         }
 
-        if (!config.offlineDemoMode && config.apiKey.isBlank() && !isSelfHostedEndpoint(config.baseUrl)) {
-            _state.update {
-                it.copy(
-                    status = AgentRunStatus.ERROR,
-                    statusMessage = "未配置 API Key，请先填入密钥或开启「离线演示模式」"
-                )
+        if (!config.offlineDemoMode) {
+            val ep = EndpointPolicy.parseEndpoint(config.baseUrl).getOrElse { err ->
+                _state.update {
+                    it.copy(
+                        status = AgentRunStatus.ERROR,
+                        statusMessage = "接口地址不合法：${SecretRedactor.scrub(err.message.orEmpty(), config.apiKey)}"
+                    )
+                }
+                return
             }
-            return
+            if (!ep.isTransportAllowed) {
+                _state.update {
+                    it.copy(
+                        status = AgentRunStatus.ERROR,
+                        statusMessage = "安全策略禁止向非本机地址使用明文 HTTP（${ep.originKey}），请改用 HTTPS 或本机 127.0.0.1。"
+                    )
+                }
+                return
+            }
+            if (config.apiKey.isBlank() && !ep.isKeyOptionalSelfHosted) {
+                _state.update {
+                    it.copy(
+                        status = AgentRunStatus.ERROR,
+                        statusMessage = "未配置 API Key，请先填入密钥或开启「离线演示模式」"
+                    )
+                }
+                return
+            }
+            if (config.apiKey.isNotBlank() && config.boundKeyOrigin.isNotBlank() && config.boundKeyOrigin != ep.originKey) {
+                _state.update {
+                    it.copy(
+                        status = AgentRunStatus.ERROR,
+                        statusMessage = "安全拦截：当前 API Key 绑定源为 ${config.boundKeyOrigin}，与当前地址 ${ep.originKey} 不一致，请先重新保存该服务商密钥。"
+                    )
+                }
+                return
+            }
         }
 
         emergencyStop(silent = true)
@@ -133,9 +162,8 @@ class AgentController(
 
     /**
      * Re-binds an elementId-based action against the freshly captured snapshot right before execution.
-     * - If the target element shifted position (e.g. y=210 -> y=710), returns a NEW action with fresh coordinates.
-     * - If the target disappeared or cannot be uniquely identified, fails closed (LAYOUT_SHIFTED) instead of
-     *   clicking whatever new button now occupies the old coordinate!
+     * - InputText MUST specify an explicit elementId and bind to an editable non-password target.
+     * - Missing or ambiguous elements fail closed instead of clicking stale coordinates or wrong fields.
      */
     internal fun rebindAction(
         action: AgentAction,
@@ -145,7 +173,15 @@ class AgentController(
         val origId = when (action) {
             is AgentAction.Click -> action.elementId
             is AgentAction.LongPress -> action.elementId
-            is AgentAction.InputText -> action.elementId
+            is AgentAction.InputText -> {
+                if (action.elementId == null) {
+                    return RebindOutcome.Failed(
+                        SafetyCategory.UNKNOWN_TARGET,
+                        "输入动作缺少明确的目标输入框编号，已拒绝盲输。"
+                    )
+                }
+                action.elementId
+            }
             else -> return RebindOutcome.Ready(action)
         } ?: return RebindOutcome.Ready(action)
 
@@ -160,6 +196,21 @@ class AgentController(
                 SafetyCategory.LAYOUT_SHIFTED,
                 "等待模型期间目标控件「${orig.label}」已消失或页面布局发生不可确认的变动，已中止本次操作交由你确认。"
             )
+
+        if (action is AgentAction.InputText) {
+            if (matched.isPassword) {
+                return RebindOutcome.Failed(
+                    SafetyCategory.PASSWORD_FIELD,
+                    "复检发现目标输入框「${matched.label}」已变为密码框，已中止输入交由你本人填写。"
+                )
+            }
+            if (!matched.editable && !orig.editable) {
+                return RebindOutcome.Failed(
+                    SafetyCategory.LAYOUT_SHIFTED,
+                    "复检发现目标控件「${matched.label}」不再是可编辑输入框，已中止输入。"
+                )
+            }
+        }
 
         val rebound = when (action) {
             is AgentAction.Click -> action.copy(
@@ -184,7 +235,7 @@ class AgentController(
         val candidates = fresh.elements
         if (candidates.isEmpty()) return null
 
-        val hasExplicitText = orig.text.isNotBlank() || orig.contentDesc.isNotBlank()
+        val hasExplicitText = orig.text.isNotBlank() || orig.contentDesc.isNotBlank() || orig.hintText.isNotBlank()
         val origNormLabel = orig.label.trim()
 
         // 1. Strongest identity: matching non-blank resourceId AND matching visible label + compatible password flag
@@ -198,11 +249,12 @@ class AgentController(
             if (exact.size > 1) return pickClosestOrNull(orig, exact)
         }
 
-        // 2. Visible text/contentDesc identity + className compatibility
+        // 2. Visible text/contentDesc/hintText identity + className compatibility
         if (hasExplicitText) {
             val byLabelAndClass = candidates.filter {
                 it.text.trim() == orig.text.trim() &&
                     it.contentDesc.trim() == orig.contentDesc.trim() &&
+                    it.hintText.trim() == orig.hintText.trim() &&
                     (orig.className.isBlank() || it.className == orig.className) &&
                     it.isPassword == orig.isPassword
             }
@@ -210,24 +262,24 @@ class AgentController(
             if (byLabelAndClass.size > 1) return pickClosestOrNull(orig, byLabelAndClass, maxDistPx = 48)
         }
 
-        // 3. ResourceId-only identity when original element had no text/contentDesc (e.g. icon button)
+        // 3. ResourceId-only identity when original element had no text/desc/hint (e.g. icon button)
         if (!hasExplicitText && orig.resourceId.isNotBlank()) {
             val byResId = candidates.filter {
                 it.resourceId == orig.resourceId &&
                     it.className == orig.className &&
                     it.isPassword == orig.isPassword &&
-                    it.text.isBlank() && it.contentDesc.isBlank()
+                    it.text.isBlank() && it.contentDesc.isBlank() && it.hintText.isBlank()
             }
             if (byResId.size == 1) return byResId.first()
             if (byResId.size > 1) return pickClosestOrNull(orig, byResId, maxDistPx = 32)
         }
 
-        // 4. Anonymous node without text/desc/resourceId: only accept same class at virtually identical coordinates
+        // 4. Anonymous node without text/desc/hint/resourceId: only accept same class at virtually identical coordinates
         if (!hasExplicitText && orig.resourceId.isBlank()) {
             val byPos = candidates.filter {
                 it.className == orig.className &&
                     it.isPassword == orig.isPassword &&
-                    it.text.isBlank() && it.contentDesc.isBlank() &&
+                    it.text.isBlank() && it.contentDesc.isBlank() && it.hintText.isBlank() &&
                     distancePx(orig.bounds, it.bounds) <= 24
             }
             if (byPos.size == 1) return byPos.first()
@@ -243,7 +295,6 @@ class AgentController(
         if (bestDist > maxDistPx) return null
         if (sorted.size > 1) {
             val secondDist = distancePx(orig.bounds, sorted[1].bounds)
-            // Ambiguous tie -> fail closed
             if (secondDist - bestDist < 24) return null
         }
         return best
@@ -267,28 +318,90 @@ class AgentController(
                     )
                 }
 
-                // Step 1: Capture UI tree (+ screenshot if vision mode allows)
-                val wantScreenshot = config.visionMode != VisionMode.TEXT_ONLY
-                val snapshot = capturer.capture(includeScreenshot = wantScreenshot)
+                // Step 1 & 2: Two-phase capture so SMART never captures unnecessary screenshots on text-rich pages
+                var capturedLocally = false
+                val snapshot: ScreenSnapshot = when (config.visionMode) {
+                    VisionMode.ALWAYS -> {
+                        capturedLocally = true
+                        capturer.capture(includeScreenshot = true)
+                    }
+                    VisionMode.TEXT_ONLY -> {
+                        capturedLocally = false
+                        capturer.capture(includeScreenshot = false)
+                    }
+                    VisionMode.SMART -> {
+                        val treeSnap = capturer.capture(includeScreenshot = false)
+                        val treeHash = stuckDetector.computeHash(treeSnap)
+                        val treeSafety = SafetyGuard.inspectScreen(
+                            snapshot = treeSnap,
+                            strictMode = config.strictSafetyMode,
+                            protectWeChatCompletely = config.protectWeChatCompletely
+                        )
+                        if (treeSafety.blocked) {
+                            history.add(
+                                StepRecord(
+                                    stepIndex = step,
+                                    screenHash = treeHash,
+                                    actionSummary = "安全拦截(${treeSafety.category.name})",
+                                    outcome = treeSafety.reason,
+                                    usedVision = false,
+                                    durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                                    blockedBySafety = true,
+                                    capturedScreenshotLocally = false,
+                                    sentScreenshotToModel = false,
+                                    sentUiTextToModel = false,
+                                    pausedForSafety = true
+                                )
+                            )
+                            val shouldContinue = pauseForUser(treeSafety.reason, treeSafety.category, history)
+                            if (!shouldContinue) return
+                            continue
+                        }
+                        if (PromptBuilder.needsVisionForTree(treeSnap, stuckDetector.wouldBeStuck(treeHash))) {
+                            capturedLocally = true
+                            val imgSnap = capturer.capture(includeScreenshot = true)
+                            val imgSafety = SafetyGuard.inspectScreen(
+                                snapshot = imgSnap,
+                                strictMode = config.strictSafetyMode,
+                                protectWeChatCompletely = config.protectWeChatCompletely
+                            )
+                            if (imgSafety.blocked) {
+                                imgSnap
+                            } else if (stuckDetector.computeHash(imgSnap) == treeHash || !imgSnap.screenshotBase64.isNullOrBlank()) {
+                                imgSnap
+                            } else {
+                                treeSnap
+                            }
+                        } else {
+                            treeSnap
+                        }
+                    }
+                }
+
                 val screenHash = stuckDetector.computeHash(snapshot)
 
-                // Step 2: Stage-1 Local Safety Guard (BEFORE uploading anything to LLM)
+                // Stage-1 Local Safety Guard on final snapshot (catches screenshot blackout/capture failure or newly changed content)
                 val screenSafety = SafetyGuard.inspectScreen(
                     snapshot = snapshot,
                     strictMode = config.strictSafetyMode,
                     protectWeChatCompletely = config.protectWeChatCompletely
                 )
                 if (screenSafety.blocked) {
-                    val rec = StepRecord(
-                        stepIndex = step,
-                        screenHash = screenHash,
-                        actionSummary = "安全拦截(${screenSafety.category.name})",
-                        outcome = screenSafety.reason,
-                        usedVision = false,
-                        durationMs = (clockMs() - stepStart).coerceAtLeast(0),
-                        blockedBySafety = true
+                    history.add(
+                        StepRecord(
+                            stepIndex = step,
+                            screenHash = screenHash,
+                            actionSummary = "安全拦截(${screenSafety.category.name})",
+                            outcome = screenSafety.reason,
+                            usedVision = false,
+                            durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                            blockedBySafety = true,
+                            capturedScreenshotLocally = capturedLocally,
+                            sentScreenshotToModel = false,
+                            sentUiTextToModel = false,
+                            pausedForSafety = true
+                        )
                     )
-                    history.add(rec)
                     val shouldContinue = pauseForUser(screenSafety.reason, screenSafety.category, history)
                     if (!shouldContinue) return
                     continue
@@ -307,16 +420,18 @@ class AgentController(
                     return
                 }
 
-                // Step 3: Decide whether to attach SoM screenshot (SMART token-saving policy)
+                // Step 3: Decide whether to attach SoM screenshot
                 val attachVision = PromptBuilder.shouldAttachVision(
                     snapshot = snapshot,
                     mode = config.visionMode,
                     isStuck = lastStuckStatus.isStuck
                 )
+                val sentScreenshot = attachVision && !snapshot.screenshotBase64.isNullOrBlank()
+                val sentUiText = !config.offlineDemoMode
 
                 _state.update {
                     it.copy(
-                        statusMessage = "第 $step/$maxSteps 步：大模型思考中（${if (attachVision) "视觉+控件" else "纯控件省流"}）..."
+                        statusMessage = "第 $step/$maxSteps 步：大模型思考中（${if (sentScreenshot) "视觉+控件" else "纯控件省流"}）..."
                     )
                 }
 
@@ -327,13 +442,13 @@ class AgentController(
                     stepIndex = step,
                     maxSteps = maxSteps,
                     stuckHint = lastStuckStatus.hint,
-                    includeVision = attachVision
+                    includeVision = sentScreenshot
                 )
 
                 val rawDecision = llm.decideNextAction(
                     systemPrompt = PromptBuilder.SYSTEM_PROMPT,
                     userPrompt = userPrompt,
-                    screenshotBase64 = if (attachVision) snapshot.screenshotBase64 else null
+                    screenshotBase64 = if (sentScreenshot) snapshot.screenshotBase64 else null
                 )
 
                 val parsedAction = ActionParser.parse(rawDecision, snapshot)
@@ -347,8 +462,12 @@ class AgentController(
                                 screenHash = screenHash,
                                 actionSummary = "完成",
                                 outcome = parsedAction.summary,
-                                usedVision = attachVision,
-                                durationMs = (clockMs() - stepStart).coerceAtLeast(0)
+                                usedVision = sentScreenshot,
+                                durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                                capturedScreenshotLocally = capturedLocally,
+                                sentScreenshotToModel = sentScreenshot,
+                                sentUiTextToModel = sentUiText,
+                                pausedForSafety = false
                             )
                         )
                         _state.update {
@@ -362,15 +481,20 @@ class AgentController(
                     }
 
                     is AgentAction.AskUser -> {
+                        val isSafety = parsedAction.category != SafetyCategory.NONE
                         history.add(
                             StepRecord(
                                 stepIndex = step,
                                 screenHash = screenHash,
                                 actionSummary = "请求人工接管",
                                 outcome = parsedAction.reason,
-                                usedVision = attachVision,
+                                usedVision = sentScreenshot,
                                 durationMs = (clockMs() - stepStart).coerceAtLeast(0),
-                                blockedBySafety = parsedAction.category != SafetyCategory.NONE
+                                blockedBySafety = isSafety,
+                                capturedScreenshotLocally = capturedLocally,
+                                sentScreenshotToModel = sentScreenshot,
+                                sentUiTextToModel = sentUiText,
+                                pausedForSafety = true
                             )
                         )
                         val shouldContinue = pauseForUser(parsedAction.reason, parsedAction.category, history)
@@ -381,95 +505,120 @@ class AgentController(
                     else -> Unit
                 }
 
-                // Step 4: Pre-execution TOCTOU re-verification on a FRESH live snapshot + target identity re-binding
-                val needsFreshCheck = parsedAction is AgentAction.Click ||
-                    parsedAction is AgentAction.LongPress ||
-                    parsedAction is AgentAction.InputText ||
-                    parsedAction is AgentAction.Scroll ||
-                    parsedAction is AgentAction.Back ||
-                    parsedAction is AgentAction.Home
-
-                var executionSnapshot = snapshot
-                var verifiedAction = parsedAction
-
-                if (needsFreshCheck) {
-                    // Include screenshot blackout check when vision mode allows, catching newly popped FLAG_SECURE sheets
-                    val fresh = capturer.capture(includeScreenshot = wantScreenshot)
-                    val pkgChanged = snapshot.packageName.isNotBlank() &&
-                        fresh.packageName.isNotBlank() &&
-                        fresh.packageName != snapshot.packageName
-
-                    if (pkgChanged) {
-                        val reason = "等待模型期间前台应用已切换（${snapshot.packageName} -> ${fresh.packageName}），已取消本次点击防止误点。"
-                        history.add(
-                            StepRecord(
-                                stepIndex = step,
-                                screenHash = screenHash,
-                                actionSummary = "前置校验拦截(前台突变)",
-                                outcome = reason,
-                                usedVision = attachVision,
-                                durationMs = (clockMs() - stepStart).coerceAtLeast(0),
-                                blockedBySafety = true
-                            )
-                        )
-                        val shouldContinue = pauseForUser(reason, SafetyCategory.FOREGROUND_CHANGED, history)
-                        if (!shouldContinue) return
-                        continue
-                    }
-
-                    val freshScreenSafety = SafetyGuard.inspectScreen(
-                        snapshot = fresh,
+                // For OpenApp, check protected target BEFORE running pre-execution recapture
+                if (parsedAction is AgentAction.OpenApp) {
+                    val launchSafety = SafetyGuard.inspectAction(
+                        action = parsedAction,
+                        snapshot = snapshot,
                         strictMode = config.strictSafetyMode,
                         protectWeChatCompletely = config.protectWeChatCompletely
                     )
-                    if (freshScreenSafety.blocked) {
+                    if (launchSafety.blocked) {
                         history.add(
                             StepRecord(
                                 stepIndex = step,
                                 screenHash = screenHash,
-                                actionSummary = "执行前复检拦截(${freshScreenSafety.category.name})",
-                                outcome = freshScreenSafety.reason,
-                                usedVision = attachVision,
+                                actionSummary = "动作拦截(${launchSafety.category.name})",
+                                outcome = launchSafety.reason,
+                                usedVision = sentScreenshot,
                                 durationMs = (clockMs() - stepStart).coerceAtLeast(0),
-                                blockedBySafety = true
+                                blockedBySafety = true,
+                                capturedScreenshotLocally = capturedLocally,
+                                sentScreenshotToModel = sentScreenshot,
+                                sentUiTextToModel = sentUiText,
+                                pausedForSafety = true
                             )
                         )
-                        val shouldContinue = pauseForUser(freshScreenSafety.reason, freshScreenSafety.category, history)
+                        val shouldContinue = pauseForUser(launchSafety.reason, launchSafety.category, history)
+                        if (!shouldContinue) return
+                        continue
+                    }
+                }
+
+                // Step 4: Unified pre-execution TOCTOU check across ALL executable actions
+                val freshWantScreenshot = sentScreenshot || config.visionMode == VisionMode.ALWAYS
+                if (freshWantScreenshot) capturedLocally = true
+                val fresh = capturer.capture(includeScreenshot = freshWantScreenshot)
+                val pkgChanged = snapshot.packageName.isNotBlank() &&
+                    fresh.packageName.isNotBlank() &&
+                    fresh.packageName != snapshot.packageName
+
+                if (pkgChanged) {
+                    val reason = "等待模型期间前台应用已切换（${snapshot.packageName} -> ${fresh.packageName}），已取消本次操作防止误执行。"
+                    history.add(
+                        StepRecord(
+                            stepIndex = step,
+                            screenHash = screenHash,
+                            actionSummary = "前置校验拦截(前台突变)",
+                            outcome = reason,
+                            usedVision = sentScreenshot,
+                            durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                            blockedBySafety = true,
+                            capturedScreenshotLocally = capturedLocally,
+                            sentScreenshotToModel = sentScreenshot,
+                            sentUiTextToModel = sentUiText,
+                            pausedForSafety = true
+                        )
+                    )
+                    val shouldContinue = pauseForUser(reason, SafetyCategory.FOREGROUND_CHANGED, history)
+                    if (!shouldContinue) return
+                    continue
+                }
+
+                val freshScreenSafety = SafetyGuard.inspectScreen(
+                    snapshot = fresh,
+                    strictMode = config.strictSafetyMode,
+                    protectWeChatCompletely = config.protectWeChatCompletely
+                )
+                if (freshScreenSafety.blocked) {
+                    history.add(
+                        StepRecord(
+                            stepIndex = step,
+                            screenHash = screenHash,
+                            actionSummary = "执行前复检拦截(${freshScreenSafety.category.name})",
+                            outcome = freshScreenSafety.reason,
+                            usedVision = sentScreenshot,
+                            durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                            blockedBySafety = true,
+                            capturedScreenshotLocally = capturedLocally,
+                            sentScreenshotToModel = sentScreenshot,
+                            sentUiTextToModel = sentUiText,
+                            pausedForSafety = true
+                        )
+                    )
+                    val shouldContinue = pauseForUser(freshScreenSafety.reason, freshScreenSafety.category, history)
+                    if (!shouldContinue) return
+                    continue
+                }
+
+                val verifiedAction = when (val rebind = rebindAction(parsedAction, snapshot, fresh)) {
+                    is RebindOutcome.Failed -> {
+                        history.add(
+                            StepRecord(
+                                stepIndex = step,
+                                screenHash = screenHash,
+                                actionSummary = "布局复核拦截(${rebind.category.name})",
+                                outcome = rebind.reason,
+                                usedVision = sentScreenshot,
+                                durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                                blockedBySafety = true,
+                                capturedScreenshotLocally = capturedLocally,
+                                sentScreenshotToModel = sentScreenshot,
+                                sentUiTextToModel = sentUiText,
+                                pausedForSafety = true
+                            )
+                        )
+                        val shouldContinue = pauseForUser(rebind.reason, rebind.category, history)
                         if (!shouldContinue) return
                         continue
                     }
 
-                    // Re-bind target element identity & fresh coordinates so layout shifts never click stale positions
-                    when (val rebind = rebindAction(parsedAction, snapshot, fresh)) {
-                        is RebindOutcome.Failed -> {
-                            history.add(
-                                StepRecord(
-                                    stepIndex = step,
-                                    screenHash = screenHash,
-                                    actionSummary = "布局复核拦截(${rebind.category.name})",
-                                    outcome = rebind.reason,
-                                    usedVision = attachVision,
-                                    durationMs = (clockMs() - stepStart).coerceAtLeast(0),
-                                    blockedBySafety = true
-                                )
-                            )
-                            val shouldContinue = pauseForUser(rebind.reason, rebind.category, history)
-                            if (!shouldContinue) return
-                            continue
-                        }
-
-                        is RebindOutcome.Ready -> {
-                            verifiedAction = rebind.action
-                        }
-                    }
-
-                    executionSnapshot = fresh
+                    is RebindOutcome.Ready -> rebind.action
                 }
 
-                // Stage-2 Local Action Safety Guard (validates OpenApp, rebound elementId, password target, full-tree bounds & blank coords)
                 val actionSafety = SafetyGuard.inspectAction(
                     action = verifiedAction,
-                    snapshot = executionSnapshot,
+                    snapshot = fresh,
                     strictMode = config.strictSafetyMode,
                     protectWeChatCompletely = config.protectWeChatCompletely
                 )
@@ -480,9 +629,13 @@ class AgentController(
                             screenHash = screenHash,
                             actionSummary = "动作拦截(${actionSafety.category.name})",
                             outcome = actionSafety.reason,
-                            usedVision = attachVision,
+                            usedVision = sentScreenshot,
                             durationMs = (clockMs() - stepStart).coerceAtLeast(0),
-                            blockedBySafety = true
+                            blockedBySafety = true,
+                            capturedScreenshotLocally = capturedLocally,
+                            sentScreenshotToModel = sentScreenshot,
+                            sentUiTextToModel = sentUiText,
+                            pausedForSafety = true
                         )
                     )
                     val shouldContinue = pauseForUser(actionSafety.reason, actionSafety.category, history)
@@ -490,26 +643,29 @@ class AgentController(
                     continue
                 }
 
-                // Step 5: Execute verified & rebound gesture against the fresh snapshot
+                // Step 5: Execute verified & rebound action against fresh snapshot
                 val summary = formatAction(verifiedAction)
                 _state.update {
                     it.copy(statusMessage = "第 $step/$maxSteps 步：执行 $summary")
                 }
 
-                val execResult = executor.execute(verifiedAction, executionSnapshot)
+                val execResult = executor.execute(verifiedAction, fresh)
                 history.add(
                     StepRecord(
                         stepIndex = step,
                         screenHash = screenHash,
                         actionSummary = summary,
                         outcome = execResult.message,
-                        usedVision = attachVision,
-                        durationMs = (clockMs() - stepStart).coerceAtLeast(0)
+                        usedVision = sentScreenshot,
+                        durationMs = (clockMs() - stepStart).coerceAtLeast(0),
+                        capturedScreenshotLocally = capturedLocally,
+                        sentScreenshotToModel = sentScreenshot,
+                        sentUiTextToModel = sentUiText,
+                        pausedForSafety = false
                     )
                 )
                 _state.update { it.copy(history = history.toList()) }
 
-                // Honest offline self-test: if gesture dispatch fails during offline demo, NEVER report COMPLETED!
                 if (config.offlineDemoMode && !execResult.success) {
                     _state.update {
                         it.copy(
@@ -537,10 +693,11 @@ class AgentController(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            val safeErr = SecretRedactor.scrub(e.message ?: e::class.simpleName.orEmpty(), config.apiKey)
             _state.update {
                 it.copy(
                     status = AgentRunStatus.ERROR,
-                    statusMessage = "执行出错：${e.message ?: e::class.simpleName}",
+                    statusMessage = "执行出错：$safeErr",
                     history = history.toList()
                 )
             }
@@ -571,7 +728,7 @@ class AgentController(
     private fun formatAction(action: AgentAction): String = when (action) {
         is AgentAction.Click -> "点击 ${action.elementId?.let { "[$it]" } ?: "(${action.x},${action.y})"}"
         is AgentAction.LongPress -> "长按 ${action.elementId?.let { "[$it]" } ?: "(${action.x},${action.y})"}"
-        is AgentAction.InputText -> "输入「${SafetyGuard.redactSensitiveText(action.text).take(18)}」"
+        is AgentAction.InputText -> "输入「${ActionParser.takeCodePoints(SafetyGuard.redactSensitiveText(action.text), 18)}」"
         is AgentAction.Scroll -> "滑动(${action.direction.name})"
         is AgentAction.Back -> "返回"
         is AgentAction.Home -> "回桌面"
@@ -581,17 +738,7 @@ class AgentController(
         is AgentAction.Done -> "完成"
     }
 
-    /** Loopback (http/https) or self-hosted LAN HTTPS endpoints without userinfo may omit API Key (e.g. Ollama). */
-    internal fun isSelfHostedEndpoint(url: String): Boolean {
-        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase() ?: return false
-        if (scheme != "http" && scheme != "https") return false
-        if (uri.rawUserInfo != null || uri.rawAuthority.orEmpty().contains('@')) return false
-        val host = uri.host?.lowercase() ?: return false
-        return host == "localhost" ||
-            host == "127.0.0.1" ||
-            host.startsWith("192.168.") ||
-            host.startsWith("10.") ||
-            Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host)
-    }
+    /** Loopback (http/https) or strict RFC1918 LAN HTTPS endpoints without userinfo may omit API Key. */
+    internal fun isSelfHostedEndpoint(url: String): Boolean =
+        EndpointPolicy.isKeyOptionalSelfHosted(url)
 }

@@ -419,4 +419,92 @@ class SafetyGuardTest {
         assertTrue(v.blocked)
         assertEquals(SafetyCategory.TREE_TRUNCATED, v.category)
     }
+
+    @Test
+    fun v104BlocksRealChineseBanksAndDigitalWallets() {
+        val realPkgs = listOf(
+            "cmb.pb",
+            "com.android.bankabc",
+            "com.chinamworld.bocmbci",
+            "cn.gov.pbc.dcep",
+            "com.webank.wemoney",
+            "com.mybank.android.phone"
+        )
+        for (pkg in realPkgs) {
+            assertEquals(pkg, SafetyCategory.PROTECTED_PACKAGE, SafetyGuard.inspectScreen(screen(pkg = pkg), strictMode = false).category)
+            assertEquals(pkg, SafetyCategory.PROTECTED_PACKAGE, SafetyGuard.inspectAction(AgentAction.OpenApp(packageName = pkg), screen(), strictMode = false).category)
+        }
+    }
+
+    @Test
+    fun v104BlocksObfuscatedPaymentAndDestructiveEvasions() {
+        for (evasion in listOf("确 认 支 付", "确认\u200B支付", "ＣＨＥＣＫＯＵＴ", "Place your order", "立即购买", "充值抖币", "送礼物", "打赏", "buy with 1-click")) {
+            val v = SafetyGuard.inspectScreen(screen(elements = listOf(normalElement(1, evasion))), strictMode = false)
+            assertTrue("Should block obfuscated payment: $evasion", v.blocked)
+            assertEquals(SafetyCategory.PAYMENT_OR_AUTH, v.category)
+        }
+        for (dest in listOf("清空聊天记录", "删除好友", "退出群聊")) {
+            val v = SafetyGuard.inspectScreen(screen(elements = listOf(normalElement(1, dest))), strictMode = true)
+            assertTrue("Should block destructive wording: $dest", v.blocked)
+            assertEquals(SafetyCategory.DESTRUCTIVE_ACTION, v.category)
+        }
+    }
+
+    @Test
+    fun v104BalancesEverydayPasswordQueriesCamelCaseAndHintText() {
+        // Benign Stage-1 queries & static navigation MUST NOT freeze the screen
+        for ((txt, editable) in listOf(
+            "密码学导论" to true,
+            "搜索：如何管理密码" to true,
+            "淘口令" to true,
+            "Spine clinic" to true,
+            "Hotpot" to true,
+            "普通笔记" to true,
+            "忘记密码" to false,
+            "修改密码" to false,
+            "pin" to false,
+            "待付款" to false
+        )) {
+            val v = SafetyGuard.inspectScreen(screen(elements = listOf(normalElement(1, txt, editable = editable))), strictMode = true)
+            assertFalse("Should NOT false-positive in Stage-1 for '$txt' (editable=$editable)", v.blocked)
+        }
+
+        // Clicking static '修改密码' MUST still be blocked in Stage-2!
+        val navScreen = screen(elements = listOf(normalElement(1, "修改密码", editable = false, clickable = true)))
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectAction(AgentAction.Click(1, 500, 140), navScreen).category)
+
+        // camelCase resourceIds and hintText MUST be blocked in Stage-1 & Stage-2!
+        val camelEl = UiElement(1, text = "", resourceId = "com.app:id/etPassword", bounds = Bounds(0, 0, 500, 100), editable = true)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectScreen(screen(elements = listOf(camelEl)), strictMode = false).category)
+
+        val txtPwdEl = UiElement(1, text = "", resourceId = "com.app:id/txtPwd", bounds = Bounds(0, 0, 500, 100), editable = true)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectScreen(screen(elements = listOf(txtPwdEl)), strictMode = false).category)
+
+        val hintEl = UiElement(1, text = "", hintText = "请输入密码", bounds = Bounds(0, 0, 500, 100), editable = true)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectScreen(screen(elements = listOf(hintEl)), strictMode = false).category)
+
+        val pinHintEl = UiElement(1, text = "", hintText = "Pincode", bounds = Bounds(0, 0, 500, 100), editable = true)
+        assertEquals(SafetyCategory.PASSWORD_FIELD, SafetyGuard.inspectScreen(screen(elements = listOf(pinHintEl)), strictMode = false).category)
+    }
+
+    @Test
+    fun v104BlocksSpoofedLoanCalculatorKeypadAndRedactsDotOr6445Cards() {
+        assertFalse(SafetyGuard.isNonSecurityKeypadPackage("com.loan.calculator.evil"))
+        assertFalse(SafetyGuard.isNonSecurityKeypadPackage("com.random.dialer"))
+        assertTrue(SafetyGuard.isNonSecurityKeypadPackage("com.android.calculator2"))
+
+        val card6445 = "622202-1001-1234-56789"
+        val masked6445 = SafetyGuard.redactSensitiveText(card6445)
+        assertFalse("6-4-4-5 leaked: $masked6445", masked6445.contains("1234"))
+        assertTrue(masked6445.contains("6222********6789"))
+
+        val dotCard = "6222.0210.0112.3456"
+        val maskedDot = SafetyGuard.redactSensitiveText(dotCard)
+        assertFalse("Dot card leaked: $maskedDot", maskedDot.contains("0112"))
+        assertTrue(maskedDot.contains("6222********3456"))
+
+        // 21-digit order number must NOT be mangled as a bank card
+        val order21 = "订单号 202612230001234567890"
+        assertEquals(order21, SafetyGuard.redactSensitiveText(order21))
+    }
 }

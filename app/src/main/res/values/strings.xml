@@ -3,4 +3,80 @@
     <string name="app_name">OpenHand</string>
     <string name="accessibility_service_label">OpenHand 视觉大模型操控服务</string>
     <string name="accessibility_service_desc">用于读取界面控件、截屏标注并执行用户下达的自动化操作。遇到密码框、验证码、支付确认或防截屏页面会自动暂停并交还人工接管。</string>
+
+    <string name="main_title">OpenHand 手机视觉操控助手</string>
+    <string name="main_subtitle">免 Root · 视觉+控件树混合操控 · 遇到验证码/密码/支付自动暂停移交人工</string>
+    <string name="step1_title">第一步：开启手机权限</string>
+    <string name="perm_acc_label">1. 无障碍服务（读屏+点击+截屏）</string>
+    <string name="perm_overlay_label">2. 悬浮窗权限（全局急停与接管）</string>
+    <string name="status_disabled">未开启</string>
+    <string name="status_enabled_check">已开启 ✓</string>
+    <string name="status_disabled_required">未开启（必选）</string>
+    <string name="status_disabled_recommended">未开启（推荐）</string>
+    <string name="btn_go_enable">去开启</string>
+    <string name="btn_toggle_hud">开启 / 关闭悬浮控制条</string>
+
+    <string name="step2_title">第二步：接入视觉大模型（兼容 OpenAI 接口）</string>
+    <string name="preset_qwen">通义 Qwen-VL</string>
+    <string name="preset_gemini">Gemini Flash</string>
+    <string name="preset_openai">GPT-4o-mini</string>
+    <string name="preset_ollama">局域网 Ollama</string>
+    <string name="preset_qwen_url">https://dashscope.aliyuncs.com/compatible-mode/v1</string>
+    <string name="preset_qwen_model">qwen-vl-plus</string>
+    <string name="preset_gemini_url">https://generativelanguage.googleapis.com/v1beta/openai</string>
+    <string name="preset_gemini_model">gemini-2.5-flash</string>
+    <string name="preset_openai_url">https://api.openai.com/v1</string>
+    <string name="preset_openai_model">gpt-4o-mini</string>
+    <string name="preset_ollama_url">http://127.0.0.1:11434/v1</string>
+    <string name="preset_ollama_model">qwen2.5vl:7b</string>
+
+    <string name="hint_base_url">接口地址 Base URL</string>
+    <string name="hint_model">模型名（如 qwen-vl-plus / gemini-2.5-flash）</string>
+    <string name="hint_api_key">API Key（按服务商源独立加密绑定，不跨域名复用）</string>
+    <string name="label_vision_mode">视觉传图策略：</string>
+    <string name="vision_smart">智能省流（推荐）</string>
+    <string name="vision_always">始终附带截图</string>
+    <string name="vision_text_only">纯控件文本（最省钱）</string>
+    <string name="cb_strict_safety">严格安全围栏（额外拦截卸载/格式化/注销、空白裸坐标、超限控件树）</string>
+    <string name="cb_protect_wechat">整包保护微信（关闭时允许普通聊天，但微信支付/转账/红包仍始终强制拦截）</string>
+    <string name="cb_offline_demo">离线演示模式（无 API Key 时测试无障碍手势通道）</string>
+    <string name="btn_save_cfg">保存配置</string>
+
+    <string name="step3_title">第三步：下达指令并运行</string>
+    <string name="hint_goal">例如：打开设置，进入显示与亮度，开启深色模式</string>
+    <string name="btn_start_task">开始执行</string>
+    <string name="btn_resume">人工接管后继续</string>
+    <string name="btn_stop">急停</string>
+    <string name="status_ready">状态：就绪</string>
+    <string name="status_fmt">状态：%1$s（%2$d/%3$d）\n%4$s</string>
+    <string name="logs_empty">暂无执行记录。填好模型配置并开启无障碍权限后，输入指令即可运行。</string>
+    <string name="logs_initial">暂无执行记录</string>
+    <string name="log_line_fmt">#%1$d %2$s %3$s -> %4$s (%5$dms)</string>
+    <string name="yes_flag">是</string>
+    <string name="no_flag">否</string>
+    <string name="log_boundary_fmt">[本地截屏:%1$s|上传图:%2$s|上传文本:%3$s|安全暂停:%4$s]</string>
+
+    <string name="toast_need_overlay">请先开启「悬浮窗权限」</string>
+    <string name="toast_hud_closed">已关闭悬浮控制条</string>
+    <string name="toast_hud_opened">悬浮控制条已开启</string>
+    <string name="toast_cfg_saved">模型与安全配置已按源绑定保存</string>
+    <string name="toast_cfg_save_err">配置保存出现异常</string>
+    <string name="toast_need_acc">请先开启 OpenHand 无障碍服务</string>
+    <string name="toast_origin_switched">已切换服务商源至 %1$s，已独立切换对应密钥</string>
+    <string name="toast_origin_invalid">当前 Base URL 无效，已清空输入框以防密钥误绑</string>
+
+    <string name="hud_ready">OpenHand 就绪</string>
+    <string name="hud_ready_drag">OpenHand 就绪（拖动可移动）</string>
+    <string name="hud_btn_resume">继续</string>
+    <string name="hud_btn_stop">急停</string>
+    <string name="hud_btn_close">×</string>
+    <string name="hud_btn_close_desc">关闭悬浮控制条</string>
+    <string name="hud_channel_name">OpenHand 悬浮控制条</string>
+    <string name="hud_notif_title">OpenHand 正在运行</string>
+    <string name="hud_notif_text">可随时点击悬浮条上的「急停」中止自动操作</string>
+    <string name="hud_running_fmt">运行中 (%1$d/%2$d) · %3$s</string>
+    <string name="hud_paused_fmt">待人工接管：%1$s</string>
+    <string name="hud_completed_fmt">已完成 · %1$s</string>
+    <string name="hud_stopped_fmt">已停止 · %1$s</string>
+    <string name="hud_error_fmt">出错 · %1$s</string>
 </resources>
