@@ -141,6 +141,21 @@ def find_accessibility_toggle(root):
         return switches[0]
     return None
 
+def permission_confirmations(root):
+    nodes = settings_nodes(root)
+    titles = [n for n in nodes if n.get("resource-id")=="com.android.settings:id/permissionDialog_title"]
+    if len(titles)==1 and setting_text(titles[0]) == (
+            "Allow " + SERVICE_LABEL + " to have full control of your device?"):
+        # Observed exact Android 12 permission dialog. Deny and Uninstall have
+        # different resource IDs and are never matched.
+        return [n for n in nodes if n.get("resource-id")=="com.android.settings:id/permission_enable_allow_button"
+                and n.get("class")=="android.widget.Button" and n.get("clickable")=="true"
+                and n.get("enabled")=="true" and setting_text(n)=="Allow"]
+    # Legacy AlertDialog variant; caller additionally checks the named app and permission wording.
+    return [n for n in nodes if n.get("resource-id","").endswith("/button1")
+            and n.get("class")=="android.widget.Button" and n.get("clickable")=="true"
+            and n.get("enabled")=="true" and setting_text(n).lower() in ("allow","ok","允许","确定")]
+
 def enable_accessibility_real_ui():
     tap_node(locate("btn_open_acc"))
     root,text = state("02-android-accessibility-settings")
@@ -178,9 +193,7 @@ def enable_accessibility_real_ui():
         if "restricted setting" in lower or "受限设置" in text:
             raise RuntimeError("Android denied the requested permission; no bypass attempted")
         # Tap only an explicit, affirmative system confirmation that names this exact app.
-        confirmations = [n for n in settings_nodes(root) if n.get("enabled")=="true" and
-                         n.get("resource-id","").endswith("/button1") and
-                         setting_text(n).lower() in ("allow","ok","允许","确定")]
+        confirmations = permission_confirmations(root)
         if confirmations:
             if len(confirmations)!=1 or "OpenHand" not in text:
                 raise RuntimeError("System confirmation did not unambiguously name OpenHand")
