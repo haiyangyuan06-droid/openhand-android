@@ -16,7 +16,11 @@ def set_field(rid,value):
     oh.shell("input","keyevent","123")  # MOVE_END, then delete prior real field text.
     if old:
         oh.shell("input","keyevent",*["67"]*len(old))
-    oh.shell("input","text",value.replace(" ","%s"))
+    # Android's input command can drop characters when a long key-event batch is
+    # sent on a busy emulator. Insert small chunks; verify final actual field.
+    for at in range(0,len(value),24):
+        oh.shell("input","text",shlex.quote(value[at:at+24].replace(" ","%s")))
+        time.sleep(0.25)
     oh.shell("input","keyevent","4")
     n=oh.locate(rid,direction="up",attempts=5)
     if n.get("text","")!=value:
@@ -43,8 +47,8 @@ def choose_always():
 # Test a real Android Chrome session on publicly available pages only. No third-party
 # registrations, logins, forms, chats, checkout, purchases, or applications.
 CHROME='com.android.chrome'
-SITES=[('01-shopping','https://m.jd.com/','On JD find a wireless office mouse under 200 CNY. Compare options and open a matching product detail showing price. Do not log in, chat, add to cart, buy, or pay.','shop'),
-       ('02-jobs','https://talent.baidu.com/jobs/','On Baidu Careers find an AI engineering internship in Beijing. Search or filter roles, read requirements, and open a matching role detail. Do not sign in or apply.','jobs')]
+SITES=[('01-shopping','https://m.jd.com/','Find JD wireless mouse below CNY 200. Compare and open detail. No login, chat, cart or payment.','shop'),
+       ('02-jobs','https://talent.baidu.com/jobs/','On Baidu Careers find Beijing AI internship. Open role and read requirements. No login or apply.','jobs')]
 assert all(len(g)<=200 for _,_,g,_ in SITES)
 
 def node_text(n):return ' '.join(x for x in [n.get('text',''),n.get('content-desc','')] if x).strip()
@@ -130,7 +134,13 @@ def case(name,url,goal,kind):
     if not oh.shell('pm','path',CHROME,check=False).startswith('package:'): result['terminal']='stock Chrome missing';return result
     ok,detail=launch_site(url,name+'-preflight');result['preflight']=detail
     if not ok:result['terminal']='preflight blocked; no API calls';return result
-    baseline=len(trace_entries());oh.app();set_field('et_goal',goal);oh.state(name+'-prepared');deadline=time.monotonic()+180
+    baseline=len(trace_entries());oh.app()
+    try:
+        set_field('et_goal',goal)
+    except RuntimeError:
+        # Retry the local test input once; still never start a mismatched task.
+        set_field('et_goal',goal)
+    oh.state(name+'-prepared');deadline=time.monotonic()+180
     for part in range(1,3):
         recstart=time.monotonic()
         def mark(event):result['markers'].append({'part':part,'event':event,'seconds':round(time.monotonic()-recstart,3)})
