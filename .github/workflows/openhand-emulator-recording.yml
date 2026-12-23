@@ -46,20 +46,94 @@ jobs:
           set -euo pipefail
           export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
           export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          # sdkmanager may close the pipe before yes; tolerate only the producer SIGPIPE, not SDK failure.
-          set +o pipefail
-          yes | sdkmanager --licenses > recording-evidence/sdk-licenses.log 2>&1
-          sdk_status=${PIPESTATUS[1]}
-          set -o pipefail
-          test "$sdk_status" -eq 0
-          sdkmanager "platform-tools" "emulator" "system-images;android-31;google_apis;x86_64" 2>&1 | tee recording-evidence/sdk-install.log
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export ANDROID_SERIAL=emulator-5554
+          echo "ANDROID_SERIAL=$ANDROID_SERIAL" >> "$GITHUB_ENV"
+          diagnose() {
+            local code=$?
+            trap - ERR
+            echo "::error::Emulator setup failed (exit $code); see emulator log and device status"
+            if [ -f recording-evidence/emulator.log ]; then tail -n 170 recording-evidence/emulator.log; fi
+            timeout 10 adb devices -l || true
+            if [ -f /tmp/openhand-emulator.pid ]; then
+              ps -p "$(cat /tmp/openhand-emulator.pid)" -o pid,etime,stat,args || true
+            fi
+            printf 'Emulator setup failed (exit %s); no app recording claimed.\n' "$code" > recording-evidence/result.txt
+            exit "$code"
+          }
+          trap diagnose ERR
+
+          # Keep preinstalled stable runner packages unless genuinely absent.
+          packages=()
+          [ -x "$ANDROID_HOME/platform-tools/adb" ] || packages+=("platform-tools")
+          [ -x "$ANDROID_HOME/emulator/emulator" ] || packages+=("emulator")
+          image="$ANDROID_HOME/system-images/android-31/google_apis/x86_64"
+          [ -s "$image/system.img" ] || packages+=("system-images;android-31;google_apis;x86_64")
+          if [ "${#packages[@]}" -gt 0 ]; then
+            set +o pipefail
+            yes | sdkmanager --licenses > recording-evidence/sdk-licenses.log 2>&1
+            sdk_status=${PIPESTATUS[1]}
+            set -o pipefail
+            test "$sdk_status" -eq 0
+            timeout 600 sdkmanager "${packages[@]}" 2>&1 | tee recording-evidence/sdk-install.log
+          fi
+          emulator -version | tee recording-evidence/emulator-version.log
+          adb version | tee recording-evidence/adb-version.log
           printf 'no\n' | avdmanager create avd --force --name openhand_evidence --package "system-images;android-31;google_apis;x86_64" --device pixel_2
           emulator -accel-check | tee recording-evidence/accel-check.log
-          emulator -avd openhand_evidence -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
-            -camera-back none -camera-front none -memory 2048 -cores 2 -no-metrics > recording-evidence/emulator.log 2>&1 &
-          echo $! > /tmp/openhand-emulator.pid
-          adb wait-for-device
-          timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ] && adb shell pm path com.android.settings >/dev/null 2>&1; do sleep 3; done'
+          timeout 15 adb start-server
+          # Current Android Emulator supports direct SwiftShader. swiftshader_indirect
+          # is deprecated as of 36.4.9. Vulkan is unnecessary for this real UI demo.
+          # Use the explicit console port so subsequent ADB operations target only this AVD.
+          emulator -avd openhand_evidence -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader -feature -Vulkan -camera-back none -camera-front none \
+            -memory 2048 -cores 2 -verbose -show-kernel > recording-evidence/emulator.log 2>&1 &
+          emulator_pid=$!
+          echo "$emulator_pid" > /tmp/openhand-emulator.pid
+          echo "Emulator launched: PID $emulator_pid"
+          connected=false
+          adb_deadline=$((SECONDS+150))
+          for i in $(seq 1 30); do
+            if [ "$SECONDS" -ge "$adb_deadline" ]; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "Emulator exited before ADB connection"
+              false
+            fi
+            if [ "$(timeout 5 adb get-state 2>/dev/null || true)" = device ]; then
+              connected=true
+              echo "ADB connected at attempt $i"
+              break
+            fi
+            if [ "$((i % 5))" -eq 0 ]; then
+              echo "Awaiting ADB, attempt $i/30"
+              timeout 5 adb devices -l || true
+              tail -n 8 recording-evidence/emulator.log || true
+            fi
+            sleep 4
+          done
+          test "$connected" = true
+          booted=false
+          boot_deadline=$((SECONDS+360))
+          for i in $(seq 1 60); do
+            if [ "$SECONDS" -ge "$boot_deadline" ]; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "Emulator exited during boot"
+              false
+            fi
+            if [ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" = 1 ] \
+              && timeout 5 adb shell pm path com.android.settings >/dev/null 2>&1; then
+              booted=true
+              echo "Android boot completed at attempt $i"
+              break
+            fi
+            if [ "$((i % 10))" -eq 0 ]; then
+              echo "Awaiting boot completion, attempt $i/60"
+              tail -n 8 recording-evidence/emulator.log || true
+            fi
+            sleep 4
+          done
+          test "$booted" = true
           adb shell input keyevent 82
           adb shell wm size 720x1280
           adb shell wm density 240
@@ -81,13 +155,16 @@ jobs:
         shell: bash
         run: |
           mkdir -p recording-evidence
-          adb shell dumpsys activity activities > recording-evidence/activity-dump.txt 2>&1 || true
-          adb logcat -d -t 1000 > recording-evidence/logcat.txt 2>&1 || true
+          timeout 15 adb shell dumpsys activity activities > recording-evidence/activity-dump.txt 2>&1 || true
+          timeout 15 adb logcat -d -t 1000 > recording-evidence/logcat.txt 2>&1 || true
           for clip in recording-evidence/*.mp4; do
             [ -f "$clip" ] || continue
             ffprobe -v error -show_format -show_streams "$clip" > "$clip.ffprobe.txt" || true
           done
-          adb emu kill || true
+          timeout 15 adb emu kill || true
+          if [ -f /tmp/openhand-emulator.pid ]; then
+            kill "$(cat /tmp/openhand-emulator.pid)" 2>/dev/null || true
+          fi
       - name: Upload only actual emulator evidence
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6, Node24
         if: always()
