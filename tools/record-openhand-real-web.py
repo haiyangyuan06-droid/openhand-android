@@ -124,6 +124,29 @@ def config():
     set_field('et_base_url',URL);set_field('et_model',MODEL)
     key=oh.locate('et_api_key');assert not key.get('text','') or key.get('text','').startswith('API Key')
     choose_always();checked('cb_strict_safety',True);checked('cb_offline_demo',False)
+    save=oh.locate('btn_save_cfg')
+    if save.get('enabled')!='true':raise RuntimeError('Save configuration disabled')
+    oh.tap_node(save)
+    time.sleep(1)
+    verify_saved_config()
+
+def verify_saved_config():
+    # On browser-to-app transitions Android relaunches MainActivity. Validate the
+    # persisted values, including settings, instead of assuming previous form text.
+    oh.app()
+    base=oh.locate('et_base_url',direction='up')
+    model=oh.locate('et_model',direction='down')
+    if base.get('text')!=URL or model.get('text')!=MODEL:
+        raise RuntimeError('Persisted model configuration mismatch; no task started')
+    mode=oh.locate('sp_vision_mode')
+    root=oh.dump('saved-config-verified')
+    if not any(n.get('package')==PKG and n.get('text')=='始终附带截图' for n in root.iter('node')):
+        raise RuntimeError('Persisted visual mode mismatch')
+    strict=oh.locate('cb_strict_safety')
+    offline=oh.locate('cb_offline_demo')
+    if strict.get('checked')!='true' or offline.get('checked')!='false':
+        raise RuntimeError('Persisted safety/demonstration settings mismatch')
+    print('Actual persisted configuration verified: loopback relay, DeepSeek model, visual mode, strict safety, no offline demo',flush=True)
 
 def trace_entries():
     p=OUT/'deepseek-actual-requests.jsonl'
@@ -134,7 +157,7 @@ def case(name,url,goal,kind):
     if not oh.shell('pm','path',CHROME,check=False).startswith('package:'): result['terminal']='stock Chrome missing';return result
     ok,detail=launch_site(url,name+'-preflight');result['preflight']=detail
     if not ok:result['terminal']='preflight blocked; no API calls';return result
-    baseline=len(trace_entries());oh.app()
+    baseline=len(trace_entries());oh.app();verify_saved_config()
     try:
         set_field('et_goal',goal)
     except RuntimeError:
@@ -184,6 +207,7 @@ def case(name,url,goal,kind):
 
 # No provider credentials are needed to bring a fresh emulator browser to ready state.
 if '--preflight-only' in sys.argv:
+    config()
     preflight=[]
     for name,url,_,_ in SITES:
         ok,detail=launch_site(url,name+'-preflight')
@@ -191,11 +215,12 @@ if '--preflight-only' in sys.argv:
         print('PREFLIGHT',json.dumps(preflight[-1],ensure_ascii=False),flush=True)
     (OUT/'website-preflight-results.json').write_text(json.dumps(preflight,ensure_ascii=False,indent=2))
     if not any(r['ready'] for r in preflight):raise SystemExit('No accessible public website; no model requests')
+    oh.app();verify_saved_config()
     raise SystemExit(0)
 
 results=[]
 try:
-    config()
+    verify_saved_config()
     ready_file=OUT/'website-preflight-results.json'
     ready={r['case']:r for r in json.loads(ready_file.read_text())} if ready_file.exists() else {}
     for args in SITES:
