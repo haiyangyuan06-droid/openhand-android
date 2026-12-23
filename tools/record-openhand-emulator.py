@@ -125,7 +125,7 @@ try:
     with Recording("01-real-onboarding"):
         app()
         root, text = state("01-permission-before")
-        if not find(root,"tv_acc_status"):
+        if find(root,"tv_acc_status") is None:
             raise RuntimeError("Main activity permission card missing")
         time.sleep(2)
         # Dedicated synthetic emulator. Operator explicitly grants test permissions via shell.
