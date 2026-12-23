@@ -2,7 +2,14 @@
 
 > 在安卓手机上本地接入多模态视觉大模型，看懂屏幕、自己动手跨 App 执行任务；采用**多层风险降低与默认失败暂停（Fail-Closed）本地安全机制**，遇到验证码、密码、支付、支付宝/微信支付/银行/数字钱包/密码管理器、截屏失败、布局偏移、超长输入或无文字不透明 WebView 画布时自动暂停交还人工接管。
 
-### 核心设计（v1.0.4 深度安全加固版）
+### v1.0.5 安全核验候选版
+
+- 输入要求明确目标、同一真实窗口和实际输入焦点；目标身份/内容不确定立即暂停，可能增加部分页面的人工接管。
+- 写入后单独核验，再核验提交前状态。系统接受提交动作不意味着业务最终成功。
+- 网络拒绝重定向、拒绝非空密钥但无来源绑定；旧版无来源的全局密钥不自动迁移，请自行重新输入。
+- 仍需隔离真机验证；测试通过不意味着可安全用于支付、密保或存有重要信息的主力手机。
+
+### 核心设计（v1.0.4 深度安全加固基础）
 - **免 Root、脱离电脑、最小权限**：基于 Android 11+（API 30+）原生无障碍服务（`AccessibilityService`）+ 原生无弹窗截屏 + 全局可拖动急停悬浮条；无 `QUERY_ALL_PACKAGES`（仅保留最小 `<queries>` 启动器声明），并同时配置 Android 12+ `data_extraction_rules.xml` 与 API 30–31 `backup_rules.xml` 显式排除 `sharedpref` / `file` / `database` / `external` 四个存储域。
 - **按服务商源（`scheme://host:port`）严格隔离 API Key**：
   - 新增 [`EndpointPolicy`](./app/src/main/java/com/openhand/agent/core/EndpointPolicy.kt) 严格 4 段十进制 IPv4 解析与 origin 规范化，拒绝 `10.evil.com`、`192.168.evil.com`、`0x7f000001`、含 `@` / `\` 的 userinfo 绕过地址及非回环明文 HTTP。

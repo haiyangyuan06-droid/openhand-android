@@ -7,22 +7,20 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.openhand.agent.core.EndpointPolicy
 import java.security.KeyStore
-import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Hardware-backed per-origin API key vault using native AndroidKeyStore AES-256-GCM (v1.0.4).
+ * AndroidKeyStore-backed per-origin API key vault using native AndroidKeyStore AES-256-GCM (v1.0.4).
  *
  * - Each provider origin (`scheme://host:port`) is encrypted under a distinct preference entry
  *   `origin_key::<origin>` with `origin` bound as GCM Associated Authenticated Data (AAD),
  *   so ciphertext copied across origins fails cryptographic authentication.
  * - Avoids deprecated `androidx.security.crypto` APIs for new writes while keeping a one-time
  *   migration path from v1.0.3 `openhand_secrets_encrypted`.
- * - When AndroidKeyStore is unavailable (e.g. JVM/Robolectric tests), stores keys strictly in
- *   process memory and NEVER falls back to plaintext disk storage.
+ * - When AndroidKeyStore is unavailable (e.g. JVM/Robolectric tests), rejects persistence and never falls back to plaintext disk storage.
  */
 object KeystoreAesGcmVault {
 
@@ -33,8 +31,6 @@ object KeystoreAesGcmVault {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_TAG_BITS = 128
     private const val GCM_IV_LEN = 12
-
-    private val memoryOnlyFallback = ConcurrentHashMap<String, String>()
 
     data class WriteResult(
         val persistedToKeystore: Boolean,
@@ -68,7 +64,7 @@ object KeystoreAesGcmVault {
         val prefs = vaultPrefs(context)
         val encoded = prefs.getString("$ENTRY_PREFIX$originKey", null)
         if (encoded.isNullOrBlank()) {
-            return memoryOnlyFallback[originKey].orEmpty()
+            return ""
         }
         return runCatching {
             val raw = Base64.decode(encoded, Base64.NO_WRAP)
@@ -81,7 +77,7 @@ object KeystoreAesGcmVault {
             cipher.updateAAD(originKey.toByteArray(Charsets.UTF_8))
             String(cipher.doFinal(ct), Charsets.UTF_8)
         }.getOrElse {
-            memoryOnlyFallback[originKey].orEmpty()
+            ""
         }
     }
 
@@ -100,18 +96,16 @@ object KeystoreAesGcmVault {
         val clean = rawApiKey.trim()
         val prefs = vaultPrefs(context)
         if (clean.isEmpty()) {
-            memoryOnlyFallback.remove(originKey)
-            prefs.edit().remove("$ENTRY_PREFIX$originKey").apply()
-            return WriteResult(persistedToKeystore = true)
+            val ok = prefs.edit().remove("$ENTRY_PREFIX$originKey").commit()
+            return WriteResult(persistedToKeystore = ok, warning = if (ok) null else "密钥删除未确认")
         }
 
         val keyRes = getOrCreateKey()
         if (keyRes.isFailure) {
-            memoryOnlyFallback[originKey] = clean
             val errName = keyRes.exceptionOrNull()?.javaClass?.simpleName ?: "KeystoreUnavailable"
             return WriteResult(
                 persistedToKeystore = false,
-                warning = "警告：本机 Android Keystore 不可用（$errName），为避免明文泄露仅在当前内存会话保留该服务商密钥。"
+                warning = "警告：本机 Android Keystore 不可用（$errName），为避免泄露，未确认保存，请重试。"
             )
         }
 
@@ -127,27 +121,23 @@ object KeystoreAesGcmVault {
             val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
             val ok = prefs.edit().putString("$ENTRY_PREFIX$originKey", encoded).commit()
             if (!ok) {
-                memoryOnlyFallback[originKey] = clean
                 WriteResult(
                     persistedToKeystore = false,
-                    warning = "警告：加密存储写入失败，仅保留本次内存会话。"
+                    warning = "警告：加密存储写入失败，未确认保存，请重试。"
                 )
             } else {
                 // Verify round-trip decryption before declaring persisted
                 val roundTrip = getKeyForOrigin(context, originKey)
                 if (roundTrip == clean) {
-                    memoryOnlyFallback.remove(originKey)
                     WriteResult(persistedToKeystore = true)
                 } else {
-                    memoryOnlyFallback[originKey] = clean
                     WriteResult(
                         persistedToKeystore = false,
-                        warning = "警告：密钥回读校验未通过，仅保留本次内存会话。"
+                        warning = "警告：密钥回读校验未通过，未确认保存，请重试。"
                     )
                 }
             }
         }.getOrElse { err ->
-            memoryOnlyFallback[originKey] = clean
             WriteResult(
                 persistedToKeystore = false,
                 warning = "警告：Android Keystore 加密异常（${err.javaClass.simpleName}），未落盘明文。"
@@ -157,7 +147,6 @@ object KeystoreAesGcmVault {
 
     fun clearOrigin(context: Context, originKey: String) {
         if (originKey.isBlank()) return
-        memoryOnlyFallback.remove(originKey)
         vaultPrefs(context).edit().remove("$ENTRY_PREFIX$originKey").apply()
     }
 }

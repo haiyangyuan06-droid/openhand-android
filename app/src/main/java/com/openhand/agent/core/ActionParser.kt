@@ -20,17 +20,28 @@ object ActionParser {
         return input.substring(0, endIdx)
     }
 
+    private fun isWellFormedUtf16(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            val c = value[i++]
+            if (c.isHighSurrogate()) {
+                if (i >= value.length || !value[i++].isLowSurrogate()) return false
+            } else if (c.isLowSurrogate()) return false
+        }
+        return true
+    }
+
     fun parse(rawOutput: String, snapshot: ScreenSnapshot? = null): AgentAction {
         val jsonStr = extractJsonObject(rawOutput)
             ?: return AgentAction.AskUser(
-                reason = "模型返回内容不是合法 JSON，无法安全执行（原文片段：${takeCodePoints(rawOutput, 80)}）"
+                reason = "模型返回内容不是合法 JSON，无法安全执行"
             )
 
         val obj = try {
             JSONObject(jsonStr)
         } catch (e: Exception) {
             return AgentAction.AskUser(
-                reason = "JSON 解析失败：${e.message}"
+                reason = "JSON 解析失败"
             )
         }
 
@@ -44,7 +55,7 @@ object ActionParser {
                 val y = optNullableInt(obj, "y")
                 val resolved = resolveCoordinates(id, x, y, snapshot)
                 if (resolved == null) {
-                    AgentAction.AskUser(reason = "模型输出的 click 缺少有效编号或坐标：$jsonStr")
+                    AgentAction.AskUser(reason = "模型输出的 click 缺少有效编号或坐标")
                 } else {
                     AgentAction.Click(
                         elementId = id,
@@ -76,8 +87,8 @@ object ActionParser {
                 val id = optNullableInt(obj, "id") ?: optNullableInt(obj, "element_id")
                 val rawText = obj.optString("text", obj.optString("value", ""))
                 val submit = obj.optBoolean("submit", false)
-                if (rawText.isEmpty()) {
-                    AgentAction.AskUser(reason = "模型请求输入文本但 text 为空")
+                if (rawText.isEmpty() || !isWellFormedUtf16(rawText)) {
+                    AgentAction.AskUser(reason = "模型请求输入文本为空或包含不完整 Unicode 字符")
                 } else {
                     val cpCount = rawText.codePointCount(0, rawText.length)
                     if (cpCount > MAX_INPUT_CODE_POINTS) {

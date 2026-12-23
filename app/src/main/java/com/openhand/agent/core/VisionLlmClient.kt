@@ -31,9 +31,10 @@ class OpenAiCompatibleClient(
     private val baseUrl: String,
     private val apiKey: String,
     private val model: String,
-    private val httpClient: OkHttpClient = defaultHttpClient(),
+    httpClient: OkHttpClient = defaultHttpClient(),
     private val boundKeyOrigin: String = ""
 ) : VisionLlmClient {
+    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -56,7 +57,7 @@ class OpenAiCompatibleClient(
         if (!ep.isTransportAllowed) {
             throw NonRetryableHttpException("安全限制：仅本机回环（localhost / 127.0.0.1）允许明文 HTTP，公网及局域网地址必须使用 HTTPS（${ep.originKey}）")
         }
-        if (apiKey.isNotBlank() && boundKeyOrigin.isNotBlank() && ep.originKey != boundKeyOrigin) {
+        if (apiKey.isNotBlank() && ep.originKey != boundKeyOrigin) {
             throw NonRetryableHttpException("安全拦截：当前密钥绑定的服务商源为 $boundKeyOrigin，拒绝跨源发送至 ${ep.originKey}")
         }
         val endpoint = "${ep.cleanBaseUrl}/chat/completions"
@@ -87,7 +88,11 @@ class OpenAiCompatibleClient(
                             throw NonRetryableHttpException(msg)
                         }
                     } else {
-                        return@withContext extractAssistantText(respBody)
+                        val assistant = extractAssistantText(respBody)
+                        if (SecretRedactor.scrub(assistant, apiKey) != assistant) {
+                            throw NonRetryableHttpException("模型响应包含疑似密钥，已停止，未执行")
+                        }
+                        return@withContext assistant
                     }
                 }
                 if (shouldRetry) continue
@@ -174,7 +179,7 @@ class OpenAiCompatibleClient(
             val detail = err?.optString("message").orEmpty()
             "大模型接口报错 HTTP $code${if (detail.isNotBlank()) ": $detail" else ""}"
         } catch (_: Exception) {
-            "大模型接口报错 HTTP $code: ${respBody.take(120)}"
+            "大模型接口报错 HTTP $code（非 JSON 错误响应）"
         }
     }
 }
