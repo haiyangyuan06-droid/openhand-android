@@ -695,7 +695,6 @@ class AgentControllerSimulationTest {
             baseConfig.copy(
                 baseUrl = "https://api.openai.com/v1",
                 apiKey = "sk-qwen-key",
-        boundKeyOrigin = EndpointPolicy.originKeyOf("https://api.openai.com/v1"),
                 boundKeyOrigin = "https://dashscope.aliyuncs.com:443"
             )
         )
@@ -747,7 +746,7 @@ class AgentControllerSimulationTest {
                         AgentConfig(
                             baseUrl = "https://mock.invalid/v1",
                             apiKey = "dummy",
-        boundKeyOrigin = EndpointPolicy.originKeyOf("https://mock.invalid/v1"),
+                            boundKeyOrigin = EndpointPolicy.originKeyOf("https://mock.invalid/v1"),
                             model = "mock",
                             visionMode = mode,
                             strictSafetyMode = false,
