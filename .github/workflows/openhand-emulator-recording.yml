@@ -4,7 +4,7 @@ name: OpenHand isolated real APK recording
 on:
   push:
     branches:
-      - recording/openhand-real-apk
+      - recording/openhand-real-vlm
   workflow_dispatch:
 
 permissions:
@@ -232,6 +232,17 @@ jobs:
           adb install /tmp/openhand.apk | tee recording-evidence/install.log
           adb shell dumpsys package com.openhand.agent | grep -E 'versionCode=|versionName=' | tee recording-evidence/installed-version.txt
           grep -q 'versionName=1.0.4' recording-evidence/installed-version.txt
+      - name: Build separately signed test-only non-suppressing inspector
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          packages=()
+          [ -s "$ANDROID_HOME/platforms/android-35/android.jar" ] || packages+=("platforms;android-35")
+          [ -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ] || packages+=("build-tools;35.0.0")
+          if [ "${#packages[@]}" -gt 0 ]; then timeout 600 sdkmanager "${packages[@]}"; fi
+          bash tools/build-evidence-inspector.sh 2>&1 | tee recording-evidence/inspector-build.log
       - name: Record real app and verify offline demo outcome
         shell: bash
         run: |

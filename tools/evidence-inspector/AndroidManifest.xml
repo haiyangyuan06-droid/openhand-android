@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.openhand.evidence">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="31" />
+    <application android:label="OpenHand isolated evidence inspector" android:debuggable="true" android:allowBackup="false" />
+    <instrumentation android:name=".NonSuppressingDump" android:targetPackage="org.openhand.evidence" android:functionalTest="true" />
+</manifest>

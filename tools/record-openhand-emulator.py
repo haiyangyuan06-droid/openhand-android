@@ -4,6 +4,7 @@ No real accounts, model keys, external LLM calls, composited mockups, or fake su
 Accessibility is granted via actual Android Settings UI; shell sets overlay only on this isolated emulator.
 """
 import pathlib
+import base64
 import re
 import subprocess
 import time
@@ -32,19 +33,23 @@ def screen(name):
     dst.write_bytes(p.stdout)
 
 def dump(name="live", retries=3):
-    remote = "/sdcard/openhand-ui.xml"
     last = ""
     for _ in range(retries):
         try:
-            shell("uiautomator", "dump", remote, timeout=15)
-            xml = adb("exec-out", "cat", remote)
+            # Unlike adb shell uiautomator dump, this instrumentation explicitly
+            # preserves existing accessibility services and never changes foreground UI.
+            output = adb("shell","am","instrument","-w","-r","org.openhand.evidence/.NonSuppressingDump",timeout=25)
+            match = re.search(r"^INSTRUMENTATION_RESULT: xml_b64=(\S+)$",output,re.MULTILINE)
+            if match is None or "FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES" not in output:
+                raise RuntimeError("Non-suppressing inspection unavailable: "+output[-500:])
+            xml = base64.b64decode(match.group(1),validate=True).decode("utf-8")
             root = ET.fromstring(xml)
             (OUT / (name + ".xml")).write_text(xml, encoding="utf-8")
             return root
-        except (subprocess.SubprocessError, ET.ParseError) as e:
+        except (subprocess.SubprocessError, ET.ParseError, ValueError, RuntimeError) as e:
             last = str(e)
             time.sleep(1)
-    raise RuntimeError("Unable to read actual UI hierarchy: " + last)
+    raise RuntimeError("Unable to read real UI without suppressing OpenHand: "+last)
 
 def find(root, rid):
     return next((x for x in root.iter("node") if x.get("resource-id", "") == PKG+":id/"+rid), None)
