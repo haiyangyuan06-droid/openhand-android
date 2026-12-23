@@ -55,6 +55,7 @@ jobs:
             trap - ERR
             echo "::error::Emulator setup failed (exit $code); see emulator log and device status"
             if [ -f recording-evidence/emulator.log ]; then tail -n 170 recording-evidence/emulator.log; fi
+            if [ -f recording-evidence/runtime-ldd-after.log ]; then grep "not found" recording-evidence/runtime-ldd-after.log || true; fi
             timeout 10 adb devices -l || true
             if [ -f /tmp/openhand-emulator.pid ]; then
               ps -p "$(cat /tmp/openhand-emulator.pid)" -o pid,etime,stat,args || true
@@ -77,6 +78,56 @@ jobs:
             set -o pipefail
             test "$sdk_status" -eq 0
             timeout 600 sdkmanager "${packages[@]}" 2>&1 | tee recording-evidence/sdk-install.log
+          fi
+          # qemu-system-x86_64 failed on this runner with missing libpulse.so.0.
+          # Only install the official Ubuntu runtime package actually established as missing.
+          timeout 180 sudo apt-get update 2>&1 | tee recording-evidence/runtime-apt-update.log
+          timeout 180 sudo apt-get install -y --no-install-recommends libpulse0 2>&1 | tee recording-evidence/runtime-apt-install.log
+
+          emulator_bin="$ANDROID_HOME/emulator/emulator"
+          qemu_bin="$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64"
+          test -x "$emulator_bin"
+          test -x "$qemu_bin"
+          inspect_runtime() {
+            local report="$1"
+            {
+              echo "=== emulator ==="
+              # The emulator supplies these private runtime libraries when launching qemu.
+              LD_LIBRARY_PATH="$ANDROID_HOME/emulator/lib64:$ANDROID_HOME/emulator/lib64/qt/lib:$ANDROID_HOME/emulator/lib64/gles_swiftshader:$ANDROID_HOME/emulator/lib64/vulkan" ldd "$emulator_bin"
+              echo "=== qemu-system-x86_64 ==="
+              LD_LIBRARY_PATH="$ANDROID_HOME/emulator/lib64:$ANDROID_HOME/emulator/lib64/qt/lib:$ANDROID_HOME/emulator/lib64/gles_swiftshader:$ANDROID_HOME/emulator/lib64/vulkan" ldd "$qemu_bin"
+            } | tee "$report"
+          }
+          inspect_runtime recording-evidence/runtime-ldd-before.log
+          mapfile -t missing < <(awk '/=> not found/{print $1}' recording-evidence/runtime-ldd-before.log | sort -u)
+          additional=()
+          for lib in "${missing[@]}"; do
+            case "$lib" in
+              libGL.so.1) additional+=(libgl1) ;;
+              libX11.so.6) additional+=(libx11-6) ;;
+              libxcb.so.1) additional+=(libxcb1) ;;
+              libXext.so.6) additional+=(libxext6) ;;
+              libXrender.so.1) additional+=(libxrender1) ;;
+              libXi.so.6) additional+=(libxi6) ;;
+              libXrandr.so.2) additional+=(libxrandr2) ;;
+              libXfixes.so.3) additional+=(libxfixes3) ;;
+              libnss3.so) additional+=(libnss3) ;;
+              libdbus-1.so.3) additional+=(libdbus-1-3) ;;
+              libasound.so.2)
+                if apt-cache show libasound2t64 >/dev/null 2>&1; then additional+=(libasound2t64)
+                else additional+=(libasound2); fi ;;
+              *) echo "Unknown missing runtime dependency: $lib; not guessing a package" ;;
+            esac
+          done
+          if [ "${#additional[@]}" -gt 0 ]; then
+            mapfile -t unique_packages < <(printf '%s\n' "${additional[@]}" | sort -u)
+            timeout 180 sudo apt-get install -y --no-install-recommends "${unique_packages[@]}" 2>&1 | tee recording-evidence/runtime-apt-additional.log
+          fi
+          inspect_runtime recording-evidence/runtime-ldd-after.log
+          if grep -q '=> not found' recording-evidence/runtime-ldd-after.log; then
+            echo "Unresolved runtime dependency; refusing emulator launch"
+            grep '=> not found' recording-evidence/runtime-ldd-after.log
+            false
           fi
           emulator -version | tee recording-evidence/emulator-version.log
           adb version | tee recording-evidence/adb-version.log

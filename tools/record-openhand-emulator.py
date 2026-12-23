@@ -45,7 +45,7 @@ def dump(name="live", retries=3):
     raise RuntimeError("Unable to read actual UI hierarchy: " + last)
 
 def find(root, rid):
-    return next((x for x in root.iter("node") if x.get("resource-id", "").endswith("/"+rid)), None)
+    return next((x for x in root.iter("node") if x.get("resource-id", "") == PKG+":id/"+rid), None)
 
 def coords(node):
     match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib["bounds"])
@@ -98,7 +98,13 @@ class Recording:
 
     def __exit__(self, typ, value, tb):
         # SIGINT triggers MP4 muxer finalization. No force-kill unless timeout.
-        shell("pkill","-2","screenrecord", check=False)
+        # Prefer exact device PID(s) if Android's toybox pkill is not installed.
+        pids = shell("pidof","screenrecord",check=False).split()
+        numeric = [p for p in pids if p.isdecimal()]
+        if numeric:
+            shell("kill","-2",*numeric,check=False)
+        elif shell("command","-v","pkill",check=False):
+            shell("pkill","-2","screenrecord",check=False)
         try:
             self.proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
@@ -128,6 +134,8 @@ try:
         shell("settings","put","secure","accessibility_enabled","1")
         shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","allow")
         time.sleep(3)
+        # Explicit Home/return triggers MainActivity.onResume and refreshes permission badges.
+        shell("input","keyevent","3")
         app()
         root, text = state("02-permission-after")
         for rid in ("tv_acc_status","tv_overlay_status"):
@@ -158,6 +166,13 @@ try:
         # The OpenHand setup screen itself may trigger its protection. That is real evidence.
         # Inspect actual state before any operator action.
         root, text = state("05-observed-start-state")
+        # Status may be below the fold. Search only the app's real run-status resource.
+        try:
+            run_status = locate("tv_run_status")
+            text = text + " | " + run_status.get("text","")
+            screen("05-observed-run-status")
+        except RuntimeError:
+            pass
         paused = any(token in text for token in ("PAUSED_FOR_USER","待人工接管","已暂停等待人工接管"))
         if paused:
             # Go to a harmless real Settings screen as *operator* after an observed pause.
@@ -177,7 +192,10 @@ try:
         root, text = state("08-return-to-app")
         try:
             status = locate("tv_run_status")
-            logs = find(dump("09-final-run-log"),"tv_logs")
+            screen("09-final-run-status")
+            # Logs can be below the fold; locate by actual ID rather than assuming visibility.
+            logs = locate("tv_logs")
+            dump("09-final-run-log")
             print("ACTUAL_FINAL_STATUS:",status.get("text",""),flush=True)
             if logs is not None:
                 print("ACTUAL_FINAL_LOG:",logs.get("text",""),flush=True)
