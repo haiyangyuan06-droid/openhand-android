@@ -74,9 +74,38 @@ def locate(rid, direction="down", attempts=8):
         time.sleep(0.5)
     raise RuntimeError("Real UI element not found: " + rid)
 
+def is_main_ui(root):
+    main_ids = ("tv_acc_status","btn_open_acc","tv_overlay_status","et_base_url",
+                "cb_offline_demo","btn_save_cfg","et_goal","btn_start_task","tv_run_status","tv_logs")
+    return any(find(root,rid) is not None for rid in main_ids)
+
 def app():
-    shell("am","start","-W","-n",ACT)
+    # ACTION_ACCESSIBILITY_SETTINGS can remain on top of the very same Android
+    # activity task. A plain am start may bring that Settings screen back, not MainActivity.
+    # First navigate back from actual Settings screens without stopping the bound service.
+    for i in range(4):
+        try:
+            root=dump("return-to-app-"+str(i))
+        except RuntimeError:
+            break
+        if is_main_ui(root):
+            return
+        if not settings_nodes(root):
+            break
+        shell("input","keyevent","4")
+        time.sleep(0.8)
+    # NEW_TASK|CLEAR_TASK clears only the UI task; never force-stop the package or its
+    # independently bound accessibility service. Verify actual visible OpenHand resource IDs.
+    launched=shell("am","start","-W","-f","0x10008000","-n",ACT)
+    print("OpenHand explicit MainActivity launch:",launched,flush=True)
     time.sleep(1.0)
+    for i in range(3):
+        root=dump("return-explicit-main-"+str(i))
+        if is_main_ui(root):
+            return
+        time.sleep(1)
+    screen("return-main-not-visible")
+    raise RuntimeError("Could not confirm actual OpenHand MainActivity; no service failure inferred")
 
 def state(label):
     root = dump(label)
@@ -264,7 +293,6 @@ try:
         # Overlay setup remains a documented shell grant on the isolated emulator only.
         shell("appops","set",PKG,"SYSTEM_ALERT_WINDOW","allow")
         time.sleep(2)
-        shell("input","keyevent","3")
         app()
         deadline=time.monotonic()+15
         while True:
@@ -275,8 +303,8 @@ try:
                 overlay is not None and "已开启" in overlay.get("text","")):
                 break
             if time.monotonic()>=deadline:
-                permission_diagnostics("02-accessibility-not-bound")
-                raise RuntimeError("Android service did not bind or badge remained disabled after real Settings grant")
+                permission_diagnostics("02-permission-badge-not-confirmed")
+                raise RuntimeError("MainActivity permission badge not confirmed; consult Android binding diagnostics")
             time.sleep(3)
         permission_diagnostics("02-accessibility-bound")
         time.sleep(2)
@@ -296,6 +324,9 @@ try:
         shell("input","keyevent","4")
         root, text = state("04-synthetic-goal")
         goal = find(root,"et_goal")
+        if goal is None:
+            try: goal = locate("et_goal",direction="up",attempts=4)
+            except RuntimeError: goal = None
         if goal is None or "Offline gesture channel test" not in goal.get("text",""):
             raise RuntimeError("Synthetic goal not present in real input")
         tap_node(locate("btn_start_task"))
