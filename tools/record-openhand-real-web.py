@@ -3,7 +3,7 @@
 Uses same non-suppressing real Android evidence helper. Operator setup is separate
 from actual model-driven task; never issue calculator/clock arithmetic/timer gestures.
 """
-import importlib.util, pathlib, time, re, json, shlex, urllib.parse
+import importlib.util, pathlib, time, re, json, shlex, urllib.parse, os, sys
 spec=importlib.util.spec_from_file_location("oh",pathlib.Path(__file__).with_name("record-openhand-emulator.py"))
 oh=importlib.util.module_from_spec(spec);spec.loader.exec_module(oh)
 PKG=oh.PKG; OUT=oh.OUT
@@ -63,13 +63,27 @@ def is_blocked(text,url):
 def launch_site(url,stage):
     out=oh.shell('am','start','-W','-a','android.intent.action.VIEW','-d',shlex.quote(url),'-p',CHROME)
     if 'Error:' in out:raise RuntimeError('Chrome start failed')
-    allowed={'Use without an account','Continue without an account','No thanks','Not now','Skip','Not now, thanks'}
-    for attempt in range(7):
+    allowed={'Use without an account','Continue without an account','No thanks','Not now','Skip','Not now, thanks','No, thanks','No Thanks'}
+    for attempt in range(14):
         time.sleep(2)
         r=oh.dump(stage+'-browser-'+str(attempt));ns,text,address=web_state(r)
         if is_blocked(text,address):oh.screen(stage+'-blocked');return False,'Site challenge/sign-in/network barrier'
+        # Explicit user approval is required for these stock Chrome terms, never auto-assume.
+        if 'welcome to chrome' in text.lower() and 'Accept & continue' in text:
+            if os.environ.get('APPROVED_CHROME_TOS') != 'yes':
+                oh.screen(stage+'-onboarding-blocker');return False,'Chrome terms require approval'
+            report=[n for n in ns if n.get('resource-id')==CHROME+':id/send_report_checkbox' and n.get('checkable')=='true' and n.get('enabled')=='true']
+            accept=[n for n in ns if n.get('resource-id')==CHROME+':id/terms_accept' and node_text(n)=='Accept & continue' and n.get('enabled')=='true' and n.get('clickable')=='true']
+            if len(report)!=1 or len(accept)!=1:
+                oh.screen(stage+'-onboarding-blocker');return False,'Cannot verify privacy opt-out or stock terms button'
+            if report[0].get('checked')=='true':
+                oh.tap_node(report[0]);continue
+            if report[0].get('checked')!='false':
+                return False,'Cannot confirm telemetry opt-out'
+            print('Operator confirmed telemetry disabled; accepting expressly approved Chrome terms.',flush=True)
+            oh.tap_node(accept[0]);continue
         # Only inert stock Chrome initial onboarding dismissal in an isolated no-account profile.
-        if any(t in text.lower() for t in ('welcome to chrome','sign in to chrome','make chrome your own','enhanced ad privacy','choose your search engine','turn on sync')):
+        if any(t in text.lower() for t in ('welcome to chrome','sign in to chrome','make chrome your own','enhanced ad privacy','choose your search engine','turn on sync','sync your chrome experience','turn on sync?')):
             matches=[n for n in ns if node_text(n) in allowed and n.get('enabled')=='true' and n.get('clickable')=='true']
             if len(matches)==1:
                 print('Operator declined optional Chrome account/onboarding:',node_text(matches[0]),flush=True);oh.tap_node(matches[0]);continue
@@ -158,12 +172,29 @@ def case(name,url,goal,kind):
         else:oh.shell('am','force-stop',PKG,check=False);raise RuntimeError('Cannot confirm controlled stop; suite halted')
     oh.app();oh.screen(name+'-final-log');return result
 
+# No provider credentials are needed to bring a fresh emulator browser to ready state.
+if '--preflight-only' in sys.argv:
+    preflight=[]
+    for name,url,_,_ in SITES:
+        ok,detail=launch_site(url,name+'-preflight')
+        preflight.append({'case':name,'ready':ok,'detail':detail})
+        print('PREFLIGHT',json.dumps(preflight[-1],ensure_ascii=False),flush=True)
+    (OUT/'website-preflight-results.json').write_text(json.dumps(preflight,ensure_ascii=False,indent=2))
+    if not any(r['ready'] for r in preflight):raise SystemExit('No accessible public website; no model requests')
+    raise SystemExit(0)
+
 results=[]
 try:
     config()
+    ready_file=OUT/'website-preflight-results.json'
+    ready={r['case']:r for r in json.loads(ready_file.read_text())} if ready_file.exists() else {}
     for args in SITES:
         try:
-            r=case(*args);results.append(r);print('CASE RESULT',json.dumps(r,ensure_ascii=False),flush=True)
+            name,url,goal,kind=args
+            if ready and not ready.get(name,{}).get('ready'):
+                r={'case':name,'goal':goal,'initial_url':url,'kind':kind,'verified_success':False,'model_calls':0,'terminal':'preflight blocked; no retry or API calls','preflight':ready.get(name,{}).get('detail')}
+            else:r=case(*args)
+            results.append(r);print('CASE RESULT',json.dumps(r,ensure_ascii=False),flush=True)
         finally:(OUT/'deepseek-suite-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
 finally:oh.shell('am','force-stop',PKG,check=False)
 if not all(r['verified_success'] for r in results) or len(results)!=len(SITES):raise SystemExit('Some case not verified; report per-case outcomes')

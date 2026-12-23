@@ -244,6 +244,13 @@ jobs:
           [ -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ] || packages+=("build-tools;35.0.0")
           if [ "${#packages[@]}" -gt 0 ]; then timeout 600 sdkmanager "${packages[@]}"; fi
           bash tools/build-evidence-inspector.sh 2>&1 | tee recording-evidence/inspector-build.log
+      - name: Verify real websites before using model
+        shell: bash
+        env:
+          APPROVED_CHROME_TOS: 'yes'
+        run: |
+          set -euo pipefail
+          python3 tools/record-openhand-real-web.py --preflight-only 2>&1 | tee recording-evidence/website-preflight.log
       - name: Actual model task suite using temporary secret (never in APK)
         shell: bash
         env:
